@@ -18,8 +18,10 @@ subprocess.run("pkill -f 'vllm.entrypoints.openai.api_server' || true; pkill -f 
 time.sleep(2)
 
 env = os.environ.copy()
+loop_args = ""
 if PROFILE_PATH:
     env["QWEN4_LOOP_PROFILE"] = PROFILE_PATH
+    loop_args = """--hf-overrides '{"architectures":["LoopedQwen4MoeForConditionalGeneration"]}' """
 
 cmd = (
     f"nohup vllm serve {MODEL_DIR} "
@@ -38,7 +40,7 @@ cmd = (
     f"--gpu-memory-utilization 0.92 "
     f"--host 127.0.0.1 --port {PORT} "
     f"--api-key {API_KEY} "
-    f"{EXTRA_ARGS} "
+    f"{loop_args}{EXTRA_ARGS} "
     f"> /content/vllm_server.log 2>&1 &"
 )
 print("Launching vLLM:", cmd, flush=True)
@@ -79,7 +81,7 @@ while time.time() - t0 < 600:
     except Exception:
         pass
     # Check if vllm process died
-    ps = subprocess.run("pgrep -f 'vllm'", shell=True, capture_output=True)
+    ps = subprocess.run("pgrep -f '[v]llm serve'", shell=True, capture_output=True)
     if ps.returncode != 0 and time.time() - t0 > 15:
         print("VLLM PROCESS EXITED EARLY! Tail of /content/vllm_server.log:", flush=True)
         print(open("/content/vllm_server.log").read()[-3500:], flush=True)

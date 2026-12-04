@@ -66,6 +66,12 @@ def main() -> None:
                 return tid, r
             # Single clean retry on transport_error
             t_out = out_dir / f"{tid}__retry1"
+        elif t_out.exists():
+            import shutil
+            shutil.rmtree(t_out)
+        if t_out.exists():
+            import shutil
+            shutil.rmtree(t_out)
         spec = load_spec(row, ext_cache)
         t_s = time.monotonic()
         try:

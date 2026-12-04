@@ -66,6 +66,8 @@ for src in (vllm_repo / "vllm").rglob("*.py"):
     shutil.copy2(src, dst)
     copied += 1
 print(f">>> [{time.time()-t0:.1f}s] Synced {copied} qwen4-moe Python files into {vp}", flush=True)
+# Re-pin transformers@v5.26.0 after vLLM install (vLLM wheel pins older transformers)
+sh("uv pip install --system --no-deps --force-reinstall 'transformers @ git+https://github.com/huggingface/transformers@v5.26.0'")
 
 # 3. cloudflared
 if sh("which cloudflared", check=False) != 0:

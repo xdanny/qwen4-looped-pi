@@ -17,7 +17,7 @@ import time
 from pathlib import Path
 import torch
 
-from qwen4_looped_pi.config import LoopedQwen4Config
+from qwen4_looped_pi.config import FP8_MODEL, FP8_REVISION, LoopedQwen4Config
 from qwen4_looped_pi.fp8_kernels import load_qwen4_fp8
 from qwen4_looped_pi.loop_modules import count_adapter_parameters
 from qwen4_looped_pi.model import LoopedQwen4MoeWrapper
@@ -45,7 +45,9 @@ def main() -> None:
     base = load_qwen4_fp8(MODEL_DIR, device="cuda")
     print(f"[0B] Loaded base in {time.time()-t0:.1f}s ({mem_gb()})", flush=True)
 
-    wrapper = LoopedQwen4MoeWrapper(base, cfg).to("cuda")
+    wrapper = LoopedQwen4MoeWrapper(
+        base, cfg, base_model_id=FP8_MODEL, base_revision=FP8_REVISION
+    ).to("cuda")
     wrapper.eval()
 
     # 1. Byte-exact T=1, pi=off parity
@@ -69,9 +71,9 @@ def main() -> None:
         logits = out.logits[:, -16:, :].float()
         loss = logits.pow(2).mean()
         loss.backward()
-        entry_g = wrapper.loop_entry.g_state_0.grad
-        mixer_g = wrapper.loop_mixers["15"].g_carry_0.grad
-        pi_g = wrapper.pi_loras["15"]["q_proj"].B.grad
+        entry_g = wrapper.loop.entry.g_state_0.grad
+        mixer_g = wrapper.loop.mixers["15"].g_carry_0.grad
+        pi_g = wrapper.pi.lora["15"]["q_proj"].B.grad
         assert entry_g is not None and torch.isfinite(entry_g).all() and entry_g.abs().sum() > 0
         assert mixer_g is not None and torch.isfinite(mixer_g).all() and mixer_g.abs().sum() > 0
         assert pi_g is not None and torch.isfinite(pi_g).all() and pi_g.abs().sum() > 0
@@ -84,15 +86,9 @@ def main() -> None:
 
     # 3. Save initialized profile for vLLM plugin smoke
     OUT_DIR.mkdir(parents=True, exist_ok=True)
-    wrapper.save_adapters(
-        OUT_DIR,
-        base_model="Qwen/Qwen4-35B-A3B",
-        base_revision="849378c8db0d4537b7c6731738147378729d8920",
-        quantized_checkpoint="Qwen/Qwen4-35B-A3B-FP8",
-        quantized_checkpoint_revision="4d35041fcd017a5608bd83bb65388757919d029c",
-        num_passes=2,
-        pi_enabled=True,
-    )
+    from dataclasses import replace
+    wrapper.loop_config = replace(wrapper.loop_config, num_passes=2, pi_enabled=True)
+    wrapper.save_adapters(OUT_DIR, unified=True)
     print(f"[0B] Saved profile manifest to {OUT_DIR}", flush=True)
 
     # Release PyTorch GPU memory before vLLM test

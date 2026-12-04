@@ -28,7 +28,7 @@ cmd = (
     f"--language-model-only "
     f"--tensor-parallel-size 1 "
     f"--max-model-len 65536 "
-    f"--max-num-seqs 4 "
+    f"--max-num-seqs 6 "
     f"--kv-cache-dtype bfloat16 "
     f"--attention-config.indexer_kv_dtype bf16 "
     f"--enable-prefix-caching "

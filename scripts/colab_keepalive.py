@@ -16,6 +16,7 @@ def main() -> int:
     args = ap.parse_args()
 
     t0 = time.monotonic()
+    consec_fail = 0
     while (time.monotonic() - t0) < args.max_minutes * 60:
         code = (
             "import subprocess, time; "
@@ -25,9 +26,17 @@ def main() -> int:
         r = subprocess.run(["colab", "exec", "-s", args.session, "--timeout", "45"], input=code, text=True, capture_output=True)
         ts = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
         if r.returncode != 0:
-            print(f"[{ts}] Keepalive FAILED rc={r.returncode}: {r.stderr.strip()[:200]}", flush=True)
-            return 1
-        print(f"[{ts}] {r.stdout.strip()}", flush=True)
+            err = (r.stderr + " " + r.stdout).strip()
+            if "No active" in err or "not found" in err or "404" in err:
+                print(f"[{ts}] Session gone: {err[:200]}", flush=True)
+                return 1
+            consec_fail += 1
+            print(f"[{ts}] Kernel busy/timeout ({consec_fail}): {err[:120]}", flush=True)
+            if consec_fail >= 10:
+                return 1
+        else:
+            consec_fail = 0
+            print(f"[{ts}] {r.stdout.strip()}", flush=True)
         time.sleep(args.interval)
     return 0
 

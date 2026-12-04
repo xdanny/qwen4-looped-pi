@@ -27,9 +27,16 @@ from qwen4_looped_pi.pi_pier_agent import EpisodeBudget, PiDeepSWEHarness, TaskS
 THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 
 
-def select_balanced_train_tasks(proto: dict, count: int, offset: int = 0) -> list[dict]:
+def select_balanced_train_tasks(
+    proto: dict, count: int, offset: int = 0, qualified_ids_path: str | None = None
+) -> list[dict]:
     cand_map = {r["instance_id"]: {**r, "task_id": r["instance_id"]} for r in iter_candidates(ROOT / "data/swe_rebench_v21/data")}
-    ids = proto["train_pool"][offset : offset + count]
+    if qualified_ids_path and Path(qualified_ids_path).is_file():
+        allowed = set(json.loads(Path(qualified_ids_path).read_text()))
+        pool_ids = [tid for tid in proto["train_pool"] if tid in allowed]
+    else:
+        pool_ids = proto["train_pool"]
+    ids = pool_ids[offset : offset + count]
     return [cand_map[tid] for tid in ids if tid in cand_map]
 
 
@@ -77,12 +84,13 @@ def main() -> None:
     ap.add_argument("--effort", default="high", choices=["off", "low", "high"])
     ap.add_argument("--n-tasks", type=int, default=40)
     ap.add_argument("--offset", type=int, default=0)
+    ap.add_argument("--qualified-ids", default="results/qualified_train_ids.json")
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--out-dir", default="results/stage1_demo_collection")
     args = ap.parse_args()
 
     proto = json.loads(Path(PROTOCOL).read_text())
-    rows = select_balanced_train_tasks(proto, args.n_tasks, offset=args.offset)
+    rows = select_balanced_train_tasks(proto, args.n_tasks, offset=args.offset, qualified_ids_path=args.qualified_ids)
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     ext_cache = ROOT / "jobs/external_cache"
@@ -112,6 +120,12 @@ def main() -> None:
             if r.get("classification") != "transport_error":
                 return tid, r
             t_out = out_dir / f"{tid}__retry1"
+        elif t_out.exists():
+            import shutil
+            shutil.rmtree(t_out)
+        if t_out.exists():
+            import shutil
+            shutil.rmtree(t_out)
         tdir = ext_cache / tid
         if not (tdir / "task.toml").is_file():
             materialize_external(tid, tdir)

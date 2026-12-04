@@ -14,8 +14,22 @@ TAPS = (15, 19, 23, 27)
 POLICY_FIELDS = ("T", "pi_enabled", "loop_cd_omega", "loop_cd_ref", "loop_cd_rms_match",
                  "carry_suppressed", "source_sha256", "profile_sha256")
 BASES = {
+    "mlx-community/Qwen4-35B-A3B-4bit-text": "a273992c21ffb7ce7fdfd67c360a6497d5bb364f",
+    "mlx-community/Qwen4-35B-A3B-6bit-text": "fecea25b27ab18ee40217e20f1e5277ec10cf472",
+    "mlx-community/Qwen4-35B-A3B-8bit": "b53e4e4ca4baad8b669c019e3d84f5235bbc3f91",
+    "Qwen/Qwen4-35B-A3B": "849378c8db0d4537b7c6731738147378729d8920",
+    "mlx-community/Qwen4-35B-A3B-4bit": "8f55c0174eea7d6ee46ccaefdc1b59b219800209",
+    "mlx-community/Qwen4-35B-A3B-6bit": "019909c5435af1b764de1d342cfd710d1e90fbcb",
     "unsloth/Qwen4-35B-A3B-MLX-4bit": "a24adf00bacd9ff46c46471bc98c6985fca48b9d",
     "mlx-community/Qwen4-35B-A3B-oQ4e-mtp": "1818a053e7a73515b84be7661dd628c4db7e375f",
+    "mlx-community/Qwen4-35B-A3B-oQ6e-mtp": "4d0d781bd280aa98bddad170406e1837d10f01ce",
+    "mlx-community/Qwen4-35B-A3B-oQ8e-mtp": "29cb24835d3c523ee1a1ebc70e29a33d450f61c0",
+}
+MAC_PRESETS = {
+    "32gb": "mlx-community/Qwen4-35B-A3B-4bit-text",
+    "48gb": "mlx-community/Qwen4-35B-A3B-6bit-text",
+    "64gb": "mlx-community/Qwen4-35B-A3B-8bit",
+    "128gb": "Qwen/Qwen4-35B-A3B",
 }
 
 

@@ -81,6 +81,8 @@ def main(argv=None):
     parser.add_argument("--num-passes", "--T", type=int, choices=(1, 2, 3))
     parser.add_argument("--pi-enabled", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--loop-cd-omega", "--cd-omega", type=float)
+    parser.add_argument("--loop-cd-ref", choices=("first", "previous"), help="Core exit used by LoopCD-Hidden")
+    parser.add_argument("--loop-cd-rms-match", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--pi-only", action="store_true", help="Export T=1 and native MLX-LM LoRA files")
     args = parser.parse_args(argv)
     path = Path(args.profile) if args.profile else Path("profile.json")
@@ -93,7 +95,10 @@ def main(argv=None):
     policy = replace(policy, num_passes=1 if args.pi_only else args.num_passes or policy.num_passes,
                      pi_enabled=True if args.pi_only else
                      (policy.pi_enabled if args.pi_enabled is None else args.pi_enabled),
-                     loop_cd_omega=policy.loop_cd_omega if args.loop_cd_omega is None else args.loop_cd_omega)
+                     loop_cd_omega=policy.loop_cd_omega if args.loop_cd_omega is None else args.loop_cd_omega,
+                     loop_cd_ref=args.loop_cd_ref or policy.loop_cd_ref,
+                     loop_cd_rms_match=(policy.loop_cd_rms_match if args.loop_cd_rms_match is None
+                                        else args.loop_cd_rms_match))
     raw, hashes = load_checkpoint(path, manifest, policy, checkpoint=args.checkpoint,
                                   pi_checkpoint=args.pi_checkpoint)
     meta = export_bundle(raw, policy, args.out_dir, hashes, pi_only=args.pi_only,

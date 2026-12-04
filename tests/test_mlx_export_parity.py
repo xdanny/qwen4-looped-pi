@@ -177,9 +177,11 @@ def test_pi_only_cli_loads_canonical_split_and_unified_files(tmp_path):
     profile = tmp_path / "profile.json"
     out = tmp_path / "out"
     profile.write_text(json.dumps(meta))
-    export_cli(["--profile", str(profile), "--pi-only", "--out-dir", str(out)])
+    export_cli(["--profile", str(profile), "--pi-only", "--out-dir", str(out),
+                "--loop-cd-ref", "previous", "--no-loop-cd-rms-match"])
     sidecar = sidecar_metadata(out)
     assert sidecar["T"] == 1 and sidecar["mlx_lora_sha256"] == digest(out / "adapters.safetensors")
+    assert sidecar["loop_cd_ref"] == "previous" and not sidecar["loop_cd_rms_match"]
     config = json.loads((out / "adapter_config.json").read_text())
     assert len(config["lora_parameters"]["keys"]) == 5 * 4
     lora = load_file(out / "adapters.safetensors")
@@ -287,13 +289,13 @@ def test_qwen4_protocol_and_http(tokenizer, effort, stream):
         server.server_close()
 
 
-def test_installed_pi_agent_completes_tool_round_trip(tmp_path, tokenizer):
+@pytest.mark.parametrize("use_mlx_cache", [False, True])
+def test_installed_pi_agent_completes_tool_round_trip(tmp_path, tokenizer, use_mlx_cache):
     binary = Path(__file__).resolve().parents[1] / ".tools/pi/node_modules/.bin/pi"
     if not binary.is_file():
         pytest.skip("Install Pi to exercise the coding agent's openai-completions provider")
     t, requests = tokenizer, []
-    def generate(prompt, limit, settings):
-        requests.append(t.decode(prompt))
+    def reply():
         yield from t.tokenize_segment("Check.")
         yield t.think_end
         if len(requests) == 1:
@@ -301,6 +303,38 @@ def test_installed_pi_agent_completes_tool_round_trip(tmp_path, tokenizer):
         else:
             yield from t.tokenize_segment("Finished the local read.")
         yield next(iter(t.end))
+    cache_hits = []
+    if use_mlx_cache:
+        mx = pytest.importorskip("mlx.core")
+        from mlx_lm.models.cache import ArraysCache
+        from mlx_qwen4_loop.generation import MLXGenerator
+
+        class ScriptedModel:
+            def make_cache(self):
+                return [ArraysCache(1)]
+
+            def __call__(self, ids, cache):
+                offset = (cache[0][0] or 0) + ids.shape[1]
+                cache[0][0] = offset
+                index = max(0, min(len(self.reply) - 1, offset - len(requests[-1])))
+                logits = mx.full((1, 1, 248320), -1e5)
+                logits[..., self.reply[index]] = 0
+                return logits
+
+        model = ScriptedModel()
+        runner = MLXGenerator(model, t.end, 16384, 256)
+
+    def generate(prompt, limit, settings):
+        requests.append(prompt)
+        if use_mlx_cache:
+            model.reply = list(reply())
+            try:
+                yield from runner(prompt, limit, {**settings, "temperature": 0.0})
+            finally:
+                generate.last_metrics = runner.last_metrics
+                cache_hits.append(runner.last_metrics["cached_tokens"])
+        else:
+            yield from reply()
     server = http_server(Service(t, generate, "test-model", 16384, 2048))
     agent = tmp_path / "agent"
     agent.mkdir()
@@ -314,7 +348,11 @@ def test_installed_pi_agent_completes_tool_round_trip(tmp_path, tokenizer):
                                 capture_output=True, timeout=30)
         assert result.returncode == 0, result.stderr + result.stdout
         assert "Finished the local read." in result.stdout
-        assert len(requests) == 2 and "exact-local-read-proof" in requests[1] and "xhigh" in requests[0]
+        assert len(requests) == 2 and "exact-local-read-proof" in t.decode(requests[1]) and "xhigh" in t.decode(requests[0])
+        boundary = max(i + 1 for i, token in enumerate(requests[0][:-1]) if token in t.end)
+        assert requests[1][:boundary] == requests[0][:boundary]
+        if use_mlx_cache:
+            assert cache_hits == [0, boundary]
     finally:
         server.shutdown()
         server.server_close()
@@ -331,22 +369,32 @@ def tiny_text_config():
                ngram_vocab_size_base=17, ple_embed_dim=4, ple_layer_ids=[2], output_gate_type="sigmoid")
 
 
-def test_mlx_decoder_prefill_decode_and_cache_ownership(raw, tmp_path):
-    mx = pytest.importorskip("mlx.core")
-    from mlx_qwen4_loop.looped_qwen4_mlx import LoopedQwen4MLX, Model, ModelArgs
-
-    # Exercise the actual MLX-LM GDN, QSA/indexer, PLE, HC and quantizable MoE modules.
-    mx.random.seed(23)
-    base = Model(ModelArgs("qwen4_moe", tiny_text_config()))
-    base.eval()
+def adapter_for_tiny_base(base, raw):
     weights = dict(raw)
     g = torch.Generator().manual_seed(74)
+    hidden = base.args.text.hidden_size
+    for key, tensor in raw.items():
+        if not key.startswith(("loop.entry.", "loop.mixers.")):
+            continue
+        field = key.rsplit(".", 1)[-1]
+        if field == "A":
+            shape = (tensor.shape[0], hidden * (8 if key.startswith("loop.entry.") else 4))
+        elif field == "B":
+            shape = (4 * hidden, tensor.shape[1])
+        elif field == "C":
+            continue
+        else:
+            shape = (4, hidden)
+        if tensor.shape != shape:
+            weights[key] = torch.randn(shape, generator=g) * 0.1
     for i in range(12, 32):
         for site in sites(i):
             linear = base.layers[i]
             for part in site.split("."):
                 linear = getattr(linear, part)
             rows, cols = linear.weight.shape
+            if hasattr(linear, "bits"):
+                cols = linear.scales.shape[1] * linear.group_size
             keys = [f"loop.{'core_lora' if i < 28 else 'coda_lora'}.{i}.{site}"]
             if i in PI_LAYERS and site.startswith("self_attn."):
                 keys.append(f"pi.lora.{i}.{site.split('.')[-1]}")
@@ -354,10 +402,29 @@ def test_mlx_decoder_prefill_decode_and_cache_ownership(raw, tmp_path):
                 rank = weights[key + ".A"].shape[0]
                 weights[key + ".A"] = torch.randn(rank, cols, generator=g) * 0.1
                 weights[key + ".B"] = torch.randn(rows, rank, generator=g) * 0.1
-    policy = Policy(3, True, 0.15)
-    profile = export_bundle(weights, policy, tmp_path, {})
-    sidecar = mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
-    loop = LoopedQwen4MLX(base, profile, sidecar)
+    return weights
+
+
+@pytest.fixture
+def make_loop(raw, tmp_path):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_qwen4_loop.looped_qwen4_mlx import LoopedQwen4MLX, Model, ModelArgs
+
+    mx.random.seed(23)
+    base = Model(ModelArgs("qwen4_moe", tiny_text_config()))
+    base.eval()
+    weights = adapter_for_tiny_base(base, raw)
+    def build(T=3, fuse=False):
+        profile = export_bundle(weights, Policy(T, True, 0.15), tmp_path, {})
+        sidecar = mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
+        return LoopedQwen4MLX(base, profile, sidecar, fuse_projections=fuse)
+    return build
+
+
+def test_mlx_decoder_prefill_decode_and_cache_ownership(make_loop):
+    import mlx.core as mx
+
+    loop = make_loop()
     cache = loop.make_cache()
     assert len({id(c) for c in cache}) == 72
     for i in TAPS:
@@ -369,7 +436,183 @@ def test_mlx_decoder_prefill_decode_and_cache_ownership(raw, tmp_path):
     assert np.max(np.abs(np.array(all_logits) - np.array(mx.concatenate([prefill, decode], axis=1)))) < 1e-4
     for i in TAPS:
         assert all(cache[i + n][0].offset == cache[i + n][1].offset == 6 for n in (0, 16, 32))
-    assert np.max(np.abs(np.array(all_logits) - np.array(base(ids)))) > 1e-5
+    assert np.max(np.abs(np.array(all_logits) - np.array(loop.base(ids)))) > 1e-5
+    fused = make_loop(fuse=True)
+    fused_logits = fused(ids, cache=fused.make_cache())
+    np.testing.assert_allclose(np.array(fused_logits), np.array(all_logits), rtol=2e-5, atol=1e-5)
+    for i in TAPS:
+        assert fused.layers[i].self_attn.groups[0].base is fused.layers[i + 16].self_attn.groups[0].base
+
+
+@pytest.mark.parametrize("bits", [None, 4, 6, 8])
+def test_native_and_fused_adapted_projection_slices(bits, monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    import mlx.nn as nn
+    from mlx_qwen4_loop.projections import AdditiveLinear, fuse_inputs
+
+    class Inputs(nn.Module):
+        def __call__(self, x):
+            return self.q_proj(x), self.k_proj(x), self.v_proj(x)
+
+    mx.random.seed(37)
+    layer = nn.Module()
+    native = layer.self_attn = Inputs()
+    x = mx.random.normal((1, 5, 128)).astype(mx.bfloat16)
+    sites, expected = [], []
+    for name, width, rank in (("q_proj", 96, 7), ("k_proj", 32, 3), ("v_proj", 32, 5)):
+        base = nn.Linear(128, width)
+        base.set_dtype(mx.bfloat16)
+        if bits is not None:
+            base = base.to_quantized(group_size=32, bits=bits)
+        a = (0.05 * mx.random.normal((rank, 128))).astype(mx.bfloat16)
+        b = (0.05 * mx.random.normal((width, rank))).astype(mx.bfloat16)
+        delta = (x.astype(mx.float32) @ a.astype(mx.float32).T) @ b.astype(mx.float32).T
+        expected.append((base(x).astype(mx.float32) + delta).astype(mx.bfloat16))
+        site = AdditiveLinear(base, a, b)
+        native[name] = site
+        sites.append(site)
+    # All production paths must retain the packed base, including construction of the fused rows.
+    monkeypatch.setattr(mx, "dequantize", lambda *a, **k: pytest.fail("unpacked a base projection"))
+    fused = fuse_inputs(layer, {}).self_attn
+    for target, plain, packed in zip(expected, native(x), fused(x), strict=True):
+        assert mx.array_equal(target, plain).item()
+        assert mx.array_equal(target, packed).item()
+    if bits is not None:
+        assert fused.groups[0].base.weight.dtype == mx.uint32
+        assert fused.groups[0].base.bits == bits
+        # A mixed-width group must dispatch its original native leaves.
+        native.v_proj = AdditiveLinear(nn.Linear(128, 32).to_quantized(bits=8 if bits == 4 else 4),
+                                       sites[-1].a, sites[-1].b)
+        assert fuse_inputs(layer, {}) is layer
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_exact_turn_reuse_matches_cold_logits_state_and_tokens(make_loop, monkeypatch, T):
+    import mlx.core as mx
+    from mlx_lm.models.cache import ArraysCache, KVCache
+    from mlx_qwen4_loop.generation import MLXGenerator
+    from mlx_qwen4_loop.serve_mlx import _sampling
+
+    # Force expansion on a branch so some unused KV rows belong to an older generation.
+    monkeypatch.setattr(KVCache, "step", 4)
+    loop = make_loop(T, fuse=True)
+    def array_bytes(x):
+        return np.asarray(mx.contiguous(x).view(mx.uint8)).tobytes()
+
+    class Trace:
+        def __init__(self):
+            self.single_logits = []
+
+        make_cache = staticmethod(loop.make_cache)
+
+        def __call__(self, ids, cache):
+            y = loop(ids, cache=cache)
+            if ids.shape[1] == 1:
+                self.single_logits.append(array_bytes(y))
+            return y
+
+    def state_bytes(bank):
+        result = []
+        for visit in bank:
+            if isinstance(visit, ArraysCache):
+                result.append(tuple(array_bytes(a) for a in visit.cache))
+            else:
+                result.append(tuple((kv.offset, *(array_bytes(a) for a in kv.keys_and_values()))
+                                    for kv in visit.caches))
+        return result
+
+    trace = Trace()
+    runner = MLXGenerator(trace, {1}, 64, 4)
+    settings = _sampling({"temperature": 0.0, "presence_penalty": 0.8, "frequency_penalty": 0.4}, "off")
+    first = [2, 3, 5, 7, 9, 1, 4, 6]
+    followup = first + [3, 1, 9, 10, 1, 4, 6]
+    # Cancel during decode. Only the completed input boundary should become reusable.
+    partial = runner(first, 9, settings)
+    next(partial)
+    partial.close()
+    assert runner.cache.tokens == tuple(first[:6])
+    for prompt, hit in ((followup, 6), (followup, 13), (first, 0), ([2, 3, 8, 7, 9, 1, 4, 6], 0)):
+        trace.single_logits.clear()
+        warm_tokens = list(runner(prompt, 3, settings))
+        warm_logits = trace.single_logits[-4:]
+        assert runner.last_metrics["cached_tokens"] == hit
+        fresh_trace = Trace()
+        fresh = MLXGenerator(fresh_trace, {1}, 64, 4)
+        assert list(fresh(prompt, 3, settings)) == warm_tokens
+        assert fresh_trace.single_logits[-4:] == warm_logits
+        assert state_bytes(fresh.cache.bank) == state_bytes(runner.cache.bank)
+        uncached = MLXGenerator(Trace(), {1}, 64, 4, prefix_cache=False)
+        assert list(uncached(prompt, 3, settings)) == warm_tokens
+        assert uncached.model.single_logits[-4:] == warm_logits
+        assert uncached.last_metrics["cached_tokens"] == 0
+
+
+def test_failed_forward_invalidates_turn_and_restores_full_penalty_history(monkeypatch):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_lm.models.cache import ArraysCache
+    from mlx_qwen4_loop import generation
+    from mlx_qwen4_loop.serve_mlx import _sampling
+
+    class Model:
+        fail = False
+
+        def make_cache(self):
+            return [ArraysCache(1)]
+
+        def __call__(self, ids, cache):
+            cache[0][0] = ids
+            if self.fail:
+                raise RuntimeError("interrupted forward")
+            return mx.zeros((*ids.shape, 53))
+
+    histories = []
+    def observe(tokens, logits):
+        histories.append(tokens.tolist())
+        return logits
+    monkeypatch.setattr(generation, "make_logits_processors", lambda **kw: [observe])
+    model = Model()
+    runner = generation.MLXGenerator(model, {1}, 32, 3)
+    settings = _sampling({"temperature": 0.0}, "low")
+    first, second = [2, 9, 1, 5], [2, 9, 1, 5, 8, 1, 6]
+    list(runner(first, 1, settings))
+    histories.clear()
+    list(runner(second, 2, settings))
+    assert runner.last_metrics["cached_tokens"] == 3
+    assert histories[:2] == [second, second + [0]]
+    model.fail = True
+    with pytest.raises(RuntimeError, match="interrupted forward"):
+        list(runner(second, 2, settings))
+    assert runner.cache.bank is None
+    model.fail = False
+    list(runner(second, 2, settings))
+    assert runner.last_metrics["cached_tokens"] == 0
+
+
+def test_benchmark_exercises_cold_warm_and_logit_parity(capsys):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_lm.models.cache import ArraysCache
+    from mlx_qwen4_loop.generation import MLXGenerator
+    from mlx_qwen4_loop.serve_mlx import benchmark
+
+    class Model:
+        def make_cache(self):
+            return [ArraysCache(1)]
+
+        def __call__(self, ids, cache):
+            current = ids.sum() if cache[0][0] is None else cache[0][0] + ids.sum()
+            cache[0][0] = current
+            return (mx.arange(53, dtype=mx.float32) * current).reshape(1, 1, -1)
+
+    class Tokenizer:
+        def render(self, messages, *args):
+            return [2, 9, 1, 2, 3, 1, 6] + ([7, 9, 1, 6] if len(messages) > 2 else [])
+
+    benchmark(Tokenizer(), MLXGenerator(Model(), {1}, 32, 3), 3, 32)
+    first, followup, cold, parity = map(json.loads, capsys.readouterr().out.splitlines())
+    assert [r["cached_tokens"] for r in (first, followup, cold)] == [0, 6, 0]
+    assert followup["prefix_cache_hit_rate"] == 0.5 and followup["decode_tok_s"] > 0
+    assert parity == dict(trial="parity", first_logits_byte_equal=True, greedy_tokens_equal=True,
+                          max_abs_first_logit_diff=0.0)
 
 
 @pytest.mark.parametrize("dtype,tol", [(torch.float32, 1e-5), (torch.bfloat16, 1e-2)])
@@ -443,32 +686,54 @@ def test_mlx_engram_reads_only_requested_shard_rows(tmp_path, mode):
     assert np.array_equal(np.array(head(ids)), np.array(expected))
 
 
-@pytest.mark.parametrize("layout", ["per_head", "equal_shards"])
-def test_mlx_loads_both_quantized_pack_layouts_through_stock_entry_point(tmp_path, monkeypatch, layout):
+@pytest.mark.parametrize("layout,bits", [("per_head", 4), ("per_head", 6), ("equal_shards", 8), ("hf", None)])
+def test_mlx_loads_checkpoint_through_serving_entry_point(tmp_path, monkeypatch, raw, layout, bits):
     mx = pytest.importorskip("mlx.core")
     from mlx.utils import tree_flatten
     from mlx_lm.models.qwen4_exp import checkpoint
+    from mlx_lm.layers.moe import QuantizedSwitchLinear, SwitchLinear
     from mlx_qwen4_loop import looped_qwen4_mlx as runtime
 
     # Keep the actual 16 hash partitions and 128-wide quantized rows while reducing
     # decoder dimensions. Only the size of the model allocated by the loader is patched.
-    cfg = {**tiny_text_config(), "num_hidden_layers": 4, "heads_per_ngram": 8, "ple_embed_dim": 2048}
+    cfg = {**tiny_text_config(), "hidden_size": 32, "moe_intermediate_size": 32,
+           "heads_per_ngram": 8, "ple_embed_dim": 2048}
     args = runtime.ModelArgs("qwen4_moe", cfg)
     model_class = runtime.Model
     mx.random.seed(41)
     base = model_class(args)
     ple = base.layers[1].ple
     table = ple.ple_embedding
-    table_quant = dict(bits=4, group_size=32)
+    table_quant = dict(bits=bits, group_size=32)
     projection_quant = dict(bits=8, group_size=32)
-    table.ngram_embedding = [emb.to_quantized(**table_quant) for emb in table.ngram_embedding]
-    ple.key_proj = ple.key_proj.to_quantized(**projection_quant)
+    quant_sites = ("model.layers.0.mlp.switch_mlp.gate_proj", "model.layers.12.linear_attn.in_proj_qkv",
+                   "model.layers.12.linear_attn.in_proj_z", "model.layers.12.linear_attn.in_proj_b",
+                   "model.layers.12.linear_attn.in_proj_a", "model.layers.15.self_attn.q_proj",
+                   "model.layers.15.self_attn.k_proj", "model.layers.15.self_attn.v_proj")
+    if bits:
+        import mlx.nn as nn
+        table.ngram_embedding = [emb.to_quantized(**table_quant) for emb in table.ngram_embedding]
+        ple.key_proj = ple.key_proj.to_quantized(**projection_quant)
+        nn.quantize(base, class_predicate=lambda path, _: table_quant if path in quant_sites else False)
+    else:
+        base.set_dtype(mx.bfloat16)
+    def cpu_expert_dtype(model, dtype):
+        # MLX 0.32.5 CPU GatherMM accepts FP32. Keep BF16 on disk and verify
+        # its loaded dtype before making this tiny CPU-only oracle executable.
+        if bits is None and mx.default_device() == mx.Device(mx.cpu):
+            for block in model.layers:
+                block.mlp.switch_mlp.set_dtype(dtype)
+
     base.eval()
-    ids = mx.array([[2, 4, 6, 8, 10, 12]])
-    expected = np.array(base(ids))
-    qcfg = dict(bits=8, group_size=64)
+    ids = mx.array([[2, 4, 1, 6, 8, 1, 10, 12]])
+    cpu_expert_dtype(base, mx.float32)
+    expected = np.array(base(ids).astype(mx.float32))
+    cpu_expert_dtype(base, mx.bfloat16)
+    qcfg = dict(bits=bits, group_size=64)
     prefix = "language_model." if layout == "equal_shards" else ""
     path = prefix + "model.layers.1.ple.ple_embedding.ngram_embedding."
+    if layout == "hf":
+        path = path.replace("model.", "model.language_model.", 1)
     weight_map = {}
     regular, eng = {}, {}
     for key, value in tree_flatten(base.parameters()):
@@ -476,33 +741,52 @@ def test_mlx_loads_both_quantized_pack_layouts_through_stock_entry_point(tmp_pat
             continue
         if key == "model.layers.1.ple.key_proj.weight":
             qcfg[prefix + key.removesuffix(".weight")] = projection_quant
-        if layout == "equal_shards":
+        if key.endswith(".weight") and key.removesuffix(".weight") in quant_sites:
+            qcfg[prefix + key.removesuffix(".weight")] = table_quant
+        if layout != "per_head":
             if key.endswith(checkpoint._FOLD_ONE):
                 value = value - 1
+            if layout == "hf" and key.startswith("model."):
+                key = key.replace("model.", "model.language_model.", 1)
+            if layout == "hf" and "switch_mlp." in key:
+                root, projection = key.split("switch_mlp.")
+                if projection == "gate_proj.weight":
+                    layer = int(root.split(".layers.")[1].split(".")[0])
+                    regular[root + "experts.gate_up_proj"] = mx.concatenate(
+                        [value, base.layers[layer].mlp.switch_mlp.up_proj.weight], axis=-2)
+                elif projection == "down_proj.weight":
+                    regular[root + "experts.down_proj"] = value
+                continue
+            if layout == "hf" and key.endswith("conv1d.weight"):
+                value = value.transpose(0, 2, 1)
             if key.endswith("hyper_connection.input_mix_weight_down.weight"):
                 regular[prefix + key.replace("input_mix_weight_down", "block_inject_weight")] = value[cfg["hc_lowrank"]:]
                 value = value[:cfg["hc_lowrank"]]
         regular[prefix + key] = value
-    if layout == "equal_shards":
+    if layout != "per_head":
         for key, value in (("layer_multipliers", table._mults), ("ngram_heads_offsets", table._offsets),
                            ("ngram_heads_vocab_sizes", table._sizes)):
             regular[path.removesuffix("ngram_embedding.") + key] = value
-        regular[path + "weight_scale"] = mx.array([1.0], mx.bfloat16)
-    for part in ("weight", "scales", "biases"):
-        arrays = [getattr(emb, part) for emb in table.ngram_embedding]
         if layout == "equal_shards":
+            regular[path + "weight_scale"] = mx.array([1.0], mx.bfloat16)
+    regular["model.vision_tower.unused"] = mx.array([1])
+    regular["mtp.unused"] = mx.array([2])
+    for part in (("weight", "scales", "biases") if bits else ("weight",)):
+        arrays = [getattr(emb, part) for emb in table.ngram_embedding]
+        if layout != "per_head":
             combined = mx.concatenate(arrays)
             padded = mx.pad(combined, [(0, -combined.shape[0] % 128), (0, 0)])
             arrays = mx.split(padded, 128)
         for i, block in enumerate(arrays):
-            stem = path + ("shards." if layout == "equal_shards" else "") + str(i)
+            stem = path + {"per_head": "", "equal_shards": "shards.", "hf": "shard_"}[layout] + str(i)
             eng[stem + "." + part] = block
             qcfg[stem] = table_quant
     for name, tensors in (("model-00001-of-00002.safetensors", regular), ("model-00002-of-00002.safetensors", eng)):
         mx.save_safetensors(str(tmp_path / name), tensors)
         weight_map.update(dict.fromkeys(tensors, name))
-    disk_cfg = dict(model_type="qwen4_moe", text_config={**cfg, "num_hidden_layers": 40, "hidden_size": 2048},
-                    quantization=qcfg)
+    disk_cfg = dict(model_type="qwen4_moe", text_config={**cfg, "num_hidden_layers": 40, "hidden_size": 2048})
+    if bits:
+        disk_cfg["quantization"] = qcfg
     (tmp_path / "config.json").write_text(json.dumps(disk_cfg))
     (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": weight_map}))
     monkeypatch.setattr(runtime, "Model", lambda full_args: model_class(args))
@@ -510,12 +794,32 @@ def test_mlx_loads_both_quantized_pack_layouts_through_stock_entry_point(tmp_pat
     export_bundle({}, Policy(1, False), sidecar, {})
     stock = runtime.load_model(tmp_path, sidecar, engram="mmap" if layout == "per_head" else "ram")
     assert type(stock) is model_class
-    actual = np.array(stock(ids))
+    if bits is None:
+        assert stock.layers[0].mlp.switch_mlp.gate_proj.weight.dtype == mx.bfloat16
+        assert stock.layers[1].ple.ple_embedding.table.parts[0]["weight"][1] == "BF16"
+    cpu_expert_dtype(stock, mx.float32)
+    actual = np.array(stock(ids).astype(mx.float32))
     np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-5)
     from mlx_lm.generate import generate_step
     decoded = list(generate_step(ids[0], stock, max_tokens=2, prefill_step_size=3))
     assert len(decoded) == 2 and int(decoded[0][0]) == expected[0, -1].argmax()
     loaded_ple = stock.layers[1].ple
-    assert (loaded_ple.key_proj.bits, loaded_ple.key_proj.group_size) == (8, 32)
-    parts = loaded_ple.ple_embedding.ngram_embedding[0]._table.parts
+    if bits:
+        assert (loaded_ple.key_proj.bits, loaded_ple.key_proj.group_size) == (8, 32)
+        assert isinstance(stock.layers[0].mlp.switch_mlp.gate_proj, QuantizedSwitchLinear)
+        assert stock.layers[0].mlp.switch_mlp.gate_proj.bits == bits
+    else:
+        assert isinstance(stock.layers[0].mlp.switch_mlp.gate_proj, SwitchLinear)
+    parts = loaded_ple.ple_embedding.table.parts
     assert len(parts) == (16 if layout == "per_head" else 128)
+    if bits:
+        adapted = tmp_path / "adapted"
+        export_bundle(adapter_for_tiny_base(stock, raw), Policy(3 if bits == 6 else 2, True, 0.15), adapted, {})
+        fused = runtime.load_model(tmp_path, adapted)
+        separate = runtime.load_model(tmp_path, adapted, fuse_projections=False)
+        for i, member in ((12, "linear_attn"), (15, "self_attn")):
+            assert all(group.base.bits == bits for group in fused.layers[i + 16][member].groups)
+        fused_y = fused(ids, cache=fused.make_cache())
+        separate_y = separate(ids, cache=separate.make_cache())
+        np.testing.assert_allclose(np.array(fused_y), np.array(separate_y), rtol=2e-5, atol=1e-5)
+        assert not np.allclose(np.array(fused_y), actual)

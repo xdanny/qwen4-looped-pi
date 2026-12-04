@@ -9,17 +9,18 @@ import os
 import re
 import struct
 from collections import defaultdict
+from functools import partial
 from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
-import ml_dtypes  # Registers bfloat16 with NumPy for safetensors' MLX reader.
 import numpy as np
 from mlx_lm.models.qwen4_exp import Model, ModelArgs
+from mlx_lm.models.qwen4_exp.layers import _keep_last
 from mlx_lm.models.qwen4_exp.model import create_attention_mask, create_ssm_mask
-from safetensors import safe_open
 
 from . import BASES, TAPS, sidecar_metadata
+from .projections import AdditiveLinear, fuse_inputs
 
 
 def _rms(x):
@@ -37,18 +38,22 @@ class HCWorkspaceEntry(nn.Module):
         self.suppress = suppress
 
     def __call__(self, anchor, previous):
-        w = self.w
-        a = anchor.reshape(*anchor.shape[:-1], *w["norm_a"].shape).astype(mx.float32)
-        s = previous.reshape(a.shape).astype(mx.float32)
+        return self._compute(anchor, previous, self.w, self.suppress)
+
+    @staticmethod
+    @partial(mx.compile, shapeless=True)
+    def _compute(anchor, previous, w, suppress):
+        a = mx.unflatten(anchor, -1, (4, -1)).astype(mx.float32)
+        s = mx.unflatten(previous, -1, (4, -1)).astype(mx.float32)
         u = (1 + w["norm_a"]) * a / _rms(a)
-        v = mx.zeros_like(u) if self.suppress else (1 + w["norm_s"]) * s / _rms(s)
-        z = mx.concatenate([v.reshape(anchor.shape), u.reshape(anchor.shape)], axis=-1) @ w["A"].T
-        d = (z @ w["B"].T).reshape(a.shape)
+        v = mx.zeros_like(u) if suppress else (1 + w["norm_s"]) * s / _rms(s)
+        z = mx.concatenate([v.flatten(-2), u.flatten(-2)], axis=-1) @ w["A"].T
+        d = mx.unflatten(z @ w["B"].T, -1, (4, -1))
         e = mx.sigmoid(z @ w["C"].T)[..., None]
         update = w["g_mix"] * _match(d, a)
-        if not self.suppress:
+        if not suppress:
             update = update + w["g_state"] * (_match(v, a) - a)
-        return (a + e * update).reshape(anchor.shape).astype(anchor.dtype)
+        return (a + e * update).flatten(-2).astype(anchor.dtype)
 
 
 class HCCrossPassMixer(nn.Module):
@@ -58,40 +63,33 @@ class HCCrossPassMixer(nn.Module):
         self.suppress = suppress
 
     def __call__(self, current, previous):
-        w = self.w
-        x = current.reshape(*current.shape[:-1], *w["norm"].shape).astype(mx.float32)
+        return self._compute(current, previous, self.w, self.suppress)
+
+    @staticmethod
+    @partial(mx.compile, shapeless=True)
+    def _compute(current, previous, w, suppress):
+        x = mx.unflatten(current, -1, (4, -1)).astype(mx.float32)
         scale = 1 + w["norm"]
-        zx = ((scale * x / _rms(x)).reshape(current.shape)) @ w["A"].T
+        zx = (scale * x / _rms(x)).flatten(-2) @ w["A"].T
         update = w["g_scale"] * x
-        if not self.suppress:
-            m = previous.reshape(x.shape).astype(mx.float32)
-            zm = ((scale * m / _rms(m)).reshape(current.shape)) @ w["A"].T
-            d = (zm @ w["B"].T).reshape(x.shape)
+        if not suppress:
+            m = mx.unflatten(previous, -1, (4, -1)).astype(mx.float32)
+            zm = (scale * m / _rms(m)).flatten(-2) @ w["A"].T
+            d = mx.unflatten(zm @ w["B"].T, -1, (4, -1))
             zx = zx + zm
             update = update + w["g_carry"] * _match(d, x)
-        return (x + mx.sigmoid(zx @ w["C"].T)[..., None] * update).reshape(current.shape).astype(current.dtype)
+        return (x + mx.sigmoid(zx @ w["C"].T)[..., None] * update).flatten(-2).astype(current.dtype)
 
 
+@partial(mx.compile, shapeless=True)
 def loop_cd_hidden(final, reference, omega, rms_match):
     if omega == 0:
         return final
-    x = final.reshape(*final.shape[:-1], 4, -1).astype(mx.float32)
-    z = x + omega * (x - reference.reshape(x.shape).astype(mx.float32))
+    x = mx.unflatten(final, -1, (4, -1)).astype(mx.float32)
+    z = x + omega * (x - mx.unflatten(reference, -1, (4, -1)).astype(mx.float32))
     if rms_match:
         z = _match(z, x)
-    return z.reshape(final.shape).astype(final.dtype)
-
-
-class AdditiveLinear(nn.Module):
-    def __init__(self, base, a, b):
-        super().__init__()
-        self.base = base
-        self.a, self.b = a.astype(mx.float32), b.astype(mx.float32)
-
-    def __call__(self, x):
-        y = self.base(x)
-        delta = (x.astype(mx.float32) @ self.a.T) @ self.b.T
-        return (y.astype(mx.float32) + delta).astype(y.dtype)
+    return z.flatten(-2).astype(final.dtype)
 
 
 def visit_layer(layer, factors):
@@ -117,7 +115,7 @@ def visit_layer(layer, factors):
 
 
 class LoopedQwen4MLX(nn.Module):
-    def __init__(self, base, meta, weights):
+    def __init__(self, base, meta, weights, *, fuse_projections=False):
         super().__init__()
         self.base = base
         self.meta = meta
@@ -132,11 +130,15 @@ class LoopedQwen4MLX(nn.Module):
                 name, field = site.rsplit(".", 1)
                 factors[int(raw_visit)][name][field] = value
         self.layers = [visit_layer(base.layers[i], factors[v]) for v, (i, _) in enumerate(self.order)]
+        if fuse_projections:
+            packed_bases = {}
+            self.layers = [fuse_inputs(layer, packed_bases) for layer in self.layers]
         self.entries, self.mixers = {}, {}
+        bridges = {k: v.astype(mx.float32) for k, v in weights.items() if not k.startswith("visits.")}
         for p in range(2, self.T + 1):
             for name in ("entry", *(f"mixers.{i}" for i in TAPS)):
-                fields = dict(_under(weights, name))
-                fields.update(_under(weights, f"pass.{p}.{name}"))
+                fields = dict(_under(bridges, name))
+                fields.update(_under(bridges, f"pass.{p}.{name}"))
                 if name == "entry":
                     self.entries[str(p)] = HCWorkspaceEntry(fields, meta["carry_suppressed"])
                 else:
@@ -186,10 +188,9 @@ def _under(weights, prefix):
     return [(k[len(prefix) + 1:], v) for k, v in weights.items() if k.startswith(prefix + ".")]
 
 
-# Both released packs contain affine-quantized Engram tables. Keep the table in
-# its original safetensors files and bring only requested rows into MLX.
-_TABLE = re.compile(r"\.ngram_embedding\.(?:shards\.)?(\d+)\.(weight|scales|biases)$")
+_TABLE = re.compile(r"\.ngram_embedding\.(?:shards\.|shard_)?(\d+)\.(weight|scales|biases)$")
 _DTYPES = {"U32": "<u4", "BF16": "<u2", "F16": "<f2", "F32": "<f4"}
+_SKIP = ("vision_tower.", "visual.", "model.vision_tower.", "model.visual.", "mtp.", "model.mtp.", "language_model.mtp.")
 
 
 def _header(path):
@@ -204,7 +205,26 @@ def _header(path):
 
 class HostTable:
     def __init__(self, parts, quant, width, scale=1.0):
-        self.parts, self.quant, self.width, self.scale = parts, quant, width, scale
+        self.parts, self.width, self.scale = parts, width, scale
+        self.groups = defaultdict(list)
+        for i, part in enumerate(parts):
+            weight, dtype = part["weight"]
+            if weight.ndim != 2 or not weight.shape[0]:
+                raise ValueError("Invalid Engram weight dimensions")
+            if dtype == "U32":
+                q = quant[i]
+                bits, group_size = q.get("bits"), q.get("group_size")
+                if (not bits or not group_size or width % group_size or q.get("mode", "affine") != "affine"
+                        or set(part) != {"weight", "scales", "biases"}
+                        or weight.shape[1] * 32 != width * bits
+                        or any(part[k][0].shape != (weight.shape[0], width // group_size)
+                               for k in ("scales", "biases")) or part["scales"][1] != part["biases"][1]):
+                    raise ValueError("Invalid affine Engram shard")
+            elif set(part) != {"weight"} or weight.shape[1] != width:
+                raise ValueError("Invalid dense Engram shard")
+            else:
+                bits, group_size = 0, 0
+            self.groups[(dtype, bits, group_size, part.get("scales", (None, None))[1])].append(i)
         self.ends = np.cumsum([p["weight"][0].shape[0] for p in parts])
 
     def gather(self, rows):
@@ -216,18 +236,23 @@ class HostTable:
             raise IndexError("Engram row outside the checkpoint")
         shards = np.searchsorted(self.ends, idx, side="right")
         blocks, order = [], []
-        for shard in np.unique(shards):
-            positions = np.flatnonzero(shards == shard)
-            local = idx[positions] - (self.ends[shard - 1] if shard else 0)
-            arrays = {}
-            for name, (mm, dtype) in self.parts[shard].items():
-                a = mx.array(mm[local])
-                arrays[name] = a.view(mx.bfloat16) if dtype == "BF16" else a
+        for (_, bits, group_size, _), group in self.groups.items():
+            positions = np.arange(idx.size) if len(self.groups) == 1 else np.flatnonzero(np.isin(shards, group))
+            if not positions.size:
+                continue
+            selected = shards[positions]
+            layout = self.parts[group[0]]
+            host = {k: np.empty((len(positions), mm.shape[1]), dtype=mm.dtype) for k, (mm, _) in layout.items()}
+            for shard in np.unique(selected):
+                take = selected == shard
+                local = idx[positions[take]] - (self.ends[shard - 1] if shard else 0)
+                for name, (mm, _) in self.parts[shard].items():
+                    host[name][take] = mm[local]
+            arrays = {k: mx.array(v).view(mx.bfloat16) if layout[k][1] == "BF16" else mx.array(v)
+                      for k, v in host.items()}
             w = arrays["weight"]
-            if "scales" in arrays:
-                q = self.quant[shard]
-                w = mx.dequantize(w, arrays["scales"], arrays["biases"],
-                                  group_size=q["group_size"], bits=q["bits"], mode=q.get("mode", "affine"))
+            if bits:
+                w = mx.dequantize(w, arrays["scales"], arrays["biases"], group_size=group_size, bits=bits)
             blocks.append(w)
             order.append(positions)
         combined = blocks[0] if len(blocks) == 1 else mx.concatenate(blocks)[mx.array(np.argsort(np.concatenate(order)))]
@@ -245,6 +270,32 @@ class HostHead(nn.Module):
         return self._table.gather(rows + self.offset)
 
 
+class HostNGramEmbedding(nn.Module):
+    """Hash all heads on-device and cross the host boundary once per PLE call."""
+
+    def __init__(self, native, table):
+        super().__init__()
+        self.native, self.table = native, table
+
+    def __call__(self, ids, cache=None):
+        native = self.native
+        n, eos = native.ngram_size, native.eos_token_id
+        prev = (cache[3] ^ eos if cache is not None and cache[3] is not None
+                else mx.full((ids.shape[0], n - 1), eos, ids.dtype))
+        history = mx.concatenate([prev, ids], axis=1)
+        if cache is not None:
+            cache[3] = _keep_last(history, n=n - 1, lengths=cache.lengths) ^ eos
+        tokens = native._ngram_tokens(history.astype(mx.int64))
+        mixed = tokens[0] * native._mults[0]
+        rows = []
+        heads = native.heads_per_ngram
+        for s in range(1, n):
+            mixed = mx.bitwise_xor(mixed, tokens[s] * native._mults[s])
+            rows.append(mixed[..., None] % native._sizes[(s - 1) * heads:s * heads])
+        global_rows = mx.concatenate(rows, axis=-1) + native._offsets
+        return self.table.gather(global_rows).flatten(-2)
+
+
 def _base_path(model):
     path = Path(model).expanduser()
     if path.is_dir():
@@ -252,8 +303,11 @@ def _base_path(model):
     if model not in BASES:
         raise ValueError(f"Use a local pack or one of {tuple(BASES)}")
     from huggingface_hub import snapshot_download
-    return Path(snapshot_download(model, revision=BASES[model], allow_patterns=[
-        "config.json", "model.safetensors.index.json", "model-0*-of-*.safetensors"]))
+    manifests = ["config.json", "model.safetensors.index.json"]
+    root = Path(snapshot_download(model, revision=BASES[model], allow_patterns=manifests))
+    index = json.loads((root / manifests[1]).read_text())["weight_map"]
+    shards = {filename for key, filename in index.items() if not key.startswith(_SKIP)}
+    return Path(snapshot_download(model, revision=BASES[model], allow_patterns=[*manifests, *sorted(shards)]))
 
 
 def load_base(model, engram="mmap"):
@@ -270,58 +324,59 @@ def load_base(model, engram="mmap"):
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     files = defaultdict(list)
     for key, filename in index.items():
-        if not key.startswith(("vision_tower.", "model.visual.", "mtp.", "language_model.mtp.")):
+        if not key.startswith(_SKIP):
             files[filename].append(key)
     weights, shards, specs, table_scale = {}, defaultdict(dict), {}, 1.0
-    qcfg = config["quantization"]
+    qcfg = config.get("quantization") or {}
     default = {k: qcfg[k] for k in ("bits", "group_size", "mode") if k in qcfg}
     for filename, names in files.items():
         path = root / filename
         start, hdr = _header(path)
-        with safe_open(str(path), framework="mlx") as reader:
-            for name in names:
-                match = _TABLE.search(name)
-                if match:
-                    shard, part = int(match[1]), match[2]
-                    info = hdr[name]
-                    dtype = info["dtype"]
-                    mm = np.memmap(path, mode="r", dtype=_DTYPES[dtype],
-                                   offset=start + info["data_offsets"][0], shape=tuple(info["shape"]))
-                    shards[shard][part] = (mm.copy() if engram == "ram" else mm, dtype)
-                    specs[shard] = qcfg.get(name.rsplit(".", 1)[0], default)
-                elif name.endswith(".ngram_embedding.weight_scale"):
-                    table_scale = reader.get_tensor(name).item()
-                else:
-                    # Tell native sanitize that nested norms are zero-centered.
-                    # Its usual layout detector looks at the Engram keys we mapped above.
-                    key = ("model.language_model." + name[len("language_model.model."):]
-                           if name.startswith("language_model.model.") else name)
-                    weights[key] = reader.get_tensor(name)
+        # Native MLX file loads are lazy. Only retained decoder tensors get evaluated.
+        tensors = mx.load(str(path)) if any(not _TABLE.search(k) for k in names) else {}
+        for name in names:
+            match = _TABLE.search(name)
+            if match:
+                shard, part = int(match[1]), match[2]
+                info = hdr[name]
+                dtype = info["dtype"]
+                mm = np.memmap(path, mode="r", dtype=_DTYPES[dtype],
+                               offset=start + info["data_offsets"][0], shape=tuple(info["shape"]))
+                shards[shard][part] = (mm.copy() if engram == "ram" else mm, dtype)
+                specs[shard] = qcfg.get(name.rsplit(".", 1)[0], default)
+            elif name.endswith(".ngram_embedding.weight_scale"):
+                table_scale = tensors[name].item()
+            else:
+                # The native zero-centered norm detector normally sees the mapped Engram keys.
+                key = ("model.language_model." + name[len("language_model.model."):]
+                       if name.startswith("language_model.model.") else name)
+                weights[key] = tensors[name]
     if sorted(shards) != list(range(len(shards))) or len(shards) not in (16, 128):
         raise ValueError("Incomplete Qwen4 Engram table")
     table = HostTable([shards[i] for i in range(len(shards))], specs, 128, table_scale)
     sizes = ple.head_vocab_sizes
     if sum(sizes) > table.ends[-1] or (len(shards) == 16 and list(table.ends) != list(np.cumsum(sizes))):
         raise ValueError("Engram row layout disagrees with the Qwen4 hash partitions")
-    for parts in shards.values():
-        if set(parts) != {"weight", "scales", "biases"} or len({a.shape[0] for a, _ in parts.values()}) != 1:
-            raise ValueError("Incomplete affine Engram shard")
-    ple.ngram_embedding = [HostHead(table, int(offset)) for offset in np.cumsum([0, *sizes[:-1]])]
+    if len(shards) == 128 and len({part["weight"][0].shape[0] for part in shards.values()}) != 1:
+        raise ValueError("Expected 128 equal-sized Engram shards")
+    ple.ngram_embedding = []
     weights = base.sanitize(weights)
+    base.layers[1].ple.ple_embedding = HostNGramEmbedding(ple, table)
 
     def quantization(path, module):
         if not hasattr(module, "to_quantized") or f"{path}.scales" not in weights:
             return False
         return qcfg.get(path, qcfg.get("language_model." + path, default))
 
-    nn.quantize(base, class_predicate=quantization)
+    if qcfg:
+        nn.quantize(base, class_predicate=quantization)
     base.load_weights(list(weights.items()), strict=True)
     base.eval()
     mx.eval(base.parameters())
     return base
 
 
-def load_model(model, sidecar, engram="mmap"):
+def load_model(model, sidecar, engram="mmap", *, fuse_projections=True):
     directory = os.open(sidecar, os.O_RDONLY)
     try:
         fcntl.flock(directory, fcntl.LOCK_SH)
@@ -329,10 +384,15 @@ def load_model(model, sidecar, engram="mmap"):
         weights = mx.load(str(Path(sidecar) / "loop_adapter_mlx.safetensors"))
         if len(weights) != meta["tensor_count"]:
             raise ValueError("Wrong number of MLX sidecar tensors")
+        # Materialize only the small sidecar in its computation dtype before serving.
+        weights = {k: v.astype(mx.float32) for k, v in weights.items()}
         mx.eval(weights)
     finally:
         os.close(directory)
     base = load_base(model, engram)
     if meta["T"] == 1 and not meta["pi_enabled"]:
         return base
-    return LoopedQwen4MLX(base, meta, weights)
+    model = LoopedQwen4MLX(base, meta, weights, fuse_projections=fuse_projections)
+    del weights
+    mx.clear_cache()
+    return model

@@ -16,9 +16,9 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import BASES
+from . import BASES, MAC_PRESETS
 
-TOKENIZER_REV = "849378c8db0d4537b7c6731738147378729d8920"
+TOKENIZER_REV = BASES["Qwen/Qwen4-35B-A3B"]
 TOKENIZER_FILES = {
     "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
     "tiktoken.model": "0962a705e31bbe4a227efd28017240ad97378a5aeb16ea0fa0b818048dda7315",
@@ -174,9 +174,10 @@ def _sampling(body, effort):
 
 
 class Service:
-    def __init__(self, tokenizer, generate, model_id, context, max_tokens):
+    def __init__(self, tokenizer, generate, model_id, context, max_tokens, *, metrics=False):
         self.tok, self.generate, self.model_id = tokenizer, generate, model_id
         self.context, self.max_tokens = context, max_tokens
+        self.metrics = metrics
         self.lock = threading.Lock()
 
     def prepare(self, body):
@@ -186,6 +187,8 @@ class Service:
             raise ValueError("Use n=1 and tool_choice auto or none")
         if type(body.get("stream", False)) is not bool:
             raise ValueError("stream must be a boolean")
+        if not isinstance(body.get("stream_options") or {}, dict):
+            raise ValueError("stream_options must be an object")
         messages = body.get("messages")
         if not isinstance(messages, list) or not messages:
             raise ValueError("messages must be a nonempty array")
@@ -246,11 +249,16 @@ class Service:
                 close = getattr(tokens, "close", None)
                 if close:
                     close()
+            metrics = getattr(self.generate, "last_metrics", {})
+            if self.metrics and metrics:
+                print(json.dumps(metrics), file=sys.stderr, flush=True)
         for event in parser.finish(reason):
             yield event, None, None
         if reason == "stop" and parser.calls:
             reason = "tool_calls"
         usage = {"prompt_tokens": len(prompt), "completion_tokens": count, "total_tokens": len(prompt) + count}
+        if metrics:
+            usage["prompt_tokens_details"] = {"cached_tokens": metrics["cached_tokens"]}
         yield {}, reason, usage
 
 
@@ -339,9 +347,41 @@ def handler(service):
     return Handler
 
 
+def benchmark(tokenizer, generate, count, context):
+    import mlx.core as mx
+
+    messages = [{"role": "system", "content": "Help maintain the package described below.\n"
+                 + "The package exports a Python client and has a test suite.\n" * 24},
+                {"role": "user", "content": "How do I run the tests?"}]
+    followup = [*messages, {"role": "assistant", "content": "Run pytest."},
+                {"role": "user", "content": "How do I run one test?"}]
+    settings = _sampling({"temperature": 0.0}, "off")
+    outputs, first_logits = [], []
+    for label, turns in (("first_turn", messages), ("followup", followup), ("cold_followup", followup)):
+        if label == "cold_followup" and generate.cache is not None:
+            generate.cache.clear()
+        prompt = tokenizer.render(turns, [], "off", True)
+        if len(prompt) + count > context:
+            raise ValueError(f"Benchmark needs at least {len(prompt) + count} context tokens")
+        capture = [] if label != "first_turn" else None
+        outputs.append(list(generate(prompt, count, settings, first_logits=capture)))
+        if capture is not None:
+            first_logits.append(capture[0])
+        print(json.dumps({"trial": label, **generate.last_metrics}), flush=True)
+    warm, cold = first_logits
+    same = mx.array_equal(warm.view(mx.uint8), cold.view(mx.uint8)).item()
+    tokens_match = outputs[1] == outputs[2]
+    print(json.dumps({"trial": "parity", "first_logits_byte_equal": same, "greedy_tokens_equal": tokens_match,
+                      "max_abs_first_logit_diff": mx.max(mx.abs(warm.astype(mx.float32) - cold)).item()}), flush=True)
+    if not same or not tokens_match:
+        raise RuntimeError("Cached and cold benchmark differ")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--model", default=next(iter(BASES)), help="Pinned pack ID or local model directory")
+    base = parser.add_mutually_exclusive_group()
+    base.add_argument("--base-model", "--model", help="Pinned Hugging Face ID or local indexed checkpoint")
+    base.add_argument("--preset", choices=MAC_PRESETS, help="Mac unified memory tier (default: 32gb)")
     parser.add_argument("--model-id", default="qwen4-loop-pi")
     parser.add_argument("--sidecar", type=Path)
     parser.add_argument("--tokenizer-dir", type=Path, help="Local copy of the pinned official tokenizer")
@@ -351,39 +391,39 @@ def main(argv=None):
     parser.add_argument("--context", type=int, default=32768)
     parser.add_argument("--max-tokens", type=int, default=8192)
     parser.add_argument("--prefill-step-size", type=int, default=256)
+    parser.add_argument("--prefix-cache", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--fuse-projections", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument("--metrics", action="store_true", help="Log throughput, memory and cached tokens per request")
+    parser.add_argument("--benchmark", action="store_true", help="Run a two-turn greedy benchmark and cold replay")
+    parser.add_argument("--benchmark-tokens", type=int, default=32, help="Fixed output tokens per benchmark trial")
     parser.add_argument("--print-pi-config", action="store_true")
     args = parser.parse_args(argv)
     if not 0 < args.max_tokens <= args.context <= 1048576 or args.prefill_step_size <= 0:
         parser.error("Choose positive token budgets with max-tokens <= context <= 1048576")
+    if args.benchmark and not 0 < args.benchmark_tokens <= args.max_tokens:
+        parser.error("Choose 1 <= benchmark-tokens <= max-tokens")
     if args.print_pi_config:
         print(json.dumps(pi_config(args.host, args.port, args.model_id, args.context, args.max_tokens), indent=2))
         return
     if not args.sidecar:
         parser.error("--sidecar must point to an exported bundle")
 
-    import mlx.core as mx
-    from mlx_lm.generate import generate_step
-    from mlx_lm.sample_utils import make_logits_processors, make_sampler
+    from .generation import MLXGenerator
     from .looped_qwen4_mlx import load_model
 
     tokenizer = NativeChat(args.tokenizer_dir)
-    model = load_model(args.model, args.sidecar, args.engram)
-
-    def generate(prompt, limit, settings):
-        sampler = make_sampler(temp=settings["temperature"], top_p=settings["top_p"],
-                               top_k=settings["top_k"], min_p=settings["min_p"])
-        modifiers = make_logits_processors(presence_penalty=settings["presence_penalty"],
-                                           frequency_penalty=settings["frequency_penalty"],
-                                           presence_context_size=args.context, frequency_context_size=args.context)
-        steps = generate_step(mx.array(prompt), model, max_tokens=limit, sampler=sampler,
-                              logits_processors=modifiers, prefill_step_size=args.prefill_step_size)
-        try:
-            for token, _ in steps:
-                yield int(token)
-        finally:
-            steps.close()
-
-    service = Service(tokenizer, generate, args.model_id, args.context, args.max_tokens)
+    base_model = args.base_model or MAC_PRESETS[args.preset or "32gb"]
+    model = load_model(base_model, args.sidecar, args.engram, fuse_projections=args.fuse_projections)
+    generate = MLXGenerator(model, tokenizer.end, args.context, args.prefill_step_size, args.prefix_cache)
+    if args.benchmark:
+        import mlx.core as mx
+        print(json.dumps({"base_model": base_model, "hub_revision": BASES.get(base_model),
+                          "sidecar": str(args.sidecar), "num_passes": getattr(model, "T", 1),
+                          "device": str(mx.default_device()), "engram": args.engram,
+                          "prefill_step_size": args.prefill_step_size, "prefix_cache": args.prefix_cache,
+                          "fuse_projections": args.fuse_projections}), flush=True)
+        return benchmark(tokenizer, generate, args.benchmark_tokens, args.context)
+    service = Service(tokenizer, generate, args.model_id, args.context, args.max_tokens, metrics=args.metrics)
     with ThreadingHTTPServer((args.host, args.port), handler(service)) as server:
         print(f"Serving {args.model_id} at http://{args.host}:{args.port}/v1", flush=True)
         server.serve_forever()

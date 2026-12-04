@@ -21,45 +21,16 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 from qwen4_looped_pi.colab_ledger import atomic_json, query_colab_usage
-from qwen4_looped_pi.data_pipeline import PROTOCOL, ROOT, materialize_external
+from qwen4_looped_pi.data_pipeline import PROTOCOL, ROOT, iter_candidates, materialize_external
 from qwen4_looped_pi.pi_pier_agent import EpisodeBudget, PiDeepSWEHarness, TaskSpec
 
 THINK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL)
 
 
 def select_balanced_train_tasks(proto: dict, count: int, offset: int = 0) -> list[dict]:
-    pool = proto["train_pool"]
-    by_lang: dict[str, list[dict]] = {}
-    for row in pool:
-        by_lang.setdefault(row["language"], []).append(row)
-    # Target mix: 25% TS, 25% Go, 25% Python, 12.5% JS, 12.5% Rust
-    order = ["typescript", "go", "python", "typescript", "go", "python", "javascript", "rust"]
-    ptrs = {k: 0 for k in by_lang}
-    selected = []
-    seen_repos: set[str] = set()
-    skipped = 0
-    while len(selected) < count:
-        progressed = False
-        for lang in order:
-            rows = by_lang.get(lang, [])
-            while ptrs[lang] < len(rows):
-                cand = rows[ptrs[lang]]
-                ptrs[lang] += 1
-                if cand["repo"] in seen_repos and len(seen_repos) < 200:
-                    continue
-                seen_repos.add(cand["repo"])
-                if skipped < offset:
-                    skipped += 1
-                    progressed = True
-                    break
-                selected.append(cand)
-                progressed = True
-                break
-            if len(selected) >= count:
-                break
-        if not progressed:
-            break
-    return selected
+    cand_map = {r["instance_id"]: {**r, "task_id": r["instance_id"]} for r in iter_candidates(ROOT / "data/swe_rebench_v21/data")}
+    ids = proto["train_pool"][offset : offset + count]
+    return [cand_map[tid] for tid in ids if tid in cand_map]
 
 
 def build_distill_record(task_id: str, lang: str, traj_path: Path) -> dict | None:

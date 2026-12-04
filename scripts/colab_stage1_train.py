@@ -228,7 +228,7 @@ def retention_examples():
     ]
 
 
-def token_windows(renderer, row, window, *, retention=False, toy=False):
+def token_windows(renderer, row, window, *, retention=False, toy=False, max_seq_len=None):
     """Score each eligible token once. Recompute from position zero through each scored window."""
     if window < 1:
         raise ValueError("The score window must be positive")
@@ -260,6 +260,12 @@ def token_windows(renderer, row, window, *, retention=False, toy=False):
             continue
         # Exclude an unscored suffix, while retaining every causal predecessor.
         end = stop - selected[::-1].index(True)
+        if max_seq_len is not None and end > max_seq_len:
+            if start >= max_seq_len:
+                break
+            end = max_seq_len
+            if not any(eligible[start:end]):
+                break
         mask = [False] * start + eligible[start:end]
         yield {
             "input_ids": [ids[:end]],
@@ -341,7 +347,14 @@ def make_anchors(args, directory, streams):
     for rows, retention in streams:
         stream_paths = []
         for row in rows:
-            batches = token_windows(renderer, row, args.window, retention=retention, toy=args.mode == "toy")
+            batches = token_windows(
+                renderer,
+                row,
+                args.window,
+                retention=retention,
+                toy=args.mode == "toy",
+                max_seq_len=getattr(args, "max_seq_len", None),
+            )
             stream_paths.extend(
                 sft.produce_prelude_anchors(document_teacher(teacher, args.window), batches, directory)
             )
@@ -572,6 +585,12 @@ def main(argv=None):
         type=int,
         default=4096,
         help="Token positions per scoring window. Each forward includes the full preceding history.",
+    )
+    p.add_argument(
+        "--max-seq-len",
+        type=int,
+        default=None,
+        help="Optional cap on full conditioning length per window (prevents long-trajectory OOM on 80 GiB GPUs).",
     )
     p.add_argument(
         "--steps", type=int, default=100, help="Use a multiple of 20 for exact substage and KL proportions"

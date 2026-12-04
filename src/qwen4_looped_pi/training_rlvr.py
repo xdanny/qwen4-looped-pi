@@ -85,33 +85,94 @@ def parity_gate(current, behavior, greedy, old_greedy):
     return dict(tokens=current.numel(), mean_abs_nats=mean, p95_abs_nats=p95, greedy_agreement=agreement)
 
 
+def _peak_context_tokens(episode):
+    if episode.get("peak_context_tokens") is not None:
+        return int(episode["peak_context_tokens"])
+    samples = episode.get("samples") or []
+    if not samples:
+        return 0
+    return max(
+        int(t["usage"]["prompt_tokens"])
+        if isinstance(t.get("usage"), dict) and t["usage"].get("prompt_tokens") is not None
+        else len(t.get("prompt_token_ids") or ())
+        for t in samples
+    )
+
+
+def shaped_reward(episode, efficiency_shaping=False):
+    """Strictly verifier-gated efficiency and anti-bloat reward (0.0 whenever verifier reward == 0)."""
+    s = episode["reward"]
+    if type(s) not in (int, float) or s not in (0, 1):
+        raise ValueError("Verifier rewards must be binary")
+    if not efficiency_shaping or s == 0:
+        return float(s)
+    cap = episode["budget"]["max_episode_tokens"]
+    if not cap:
+        raise ValueError("Efficiency shaping requires a predeclared finite generation cap")
+    ops = episode["primitive_ops"]
+    out_tok = episode["output_tokens"]
+    peak_ctx = _peak_context_tokens(episode)
+    ops_bonus = 0.12 * max(0.0, min(1.0, 1.0 - ops / 40.0))
+    out_pen = 0.08 * min(1.0, out_tok / cap)
+    ctx_pen = 0.08 * min(1.0, max(0.0, peak_ctx - 20000.0) / 45536.0)
+    return float(s) * (1.0 + ops_bonus - out_pen - ctx_pen)
+
+
 def relative_advantages(episodes, efficiency_shaping=False):
     successes = [e["reward"] for e in episodes]
     if any(type(s) not in (int, float) or s not in (0, 1) for s in successes):
         raise ValueError("Verifier rewards must be binary")
-    rewards = torch.tensor(successes, dtype=torch.float64)
-    if len(set(successes)) < 2:
-        return torch.zeros_like(rewards)
-    if efficiency_shaping:
-        for i, e in enumerate(episodes):
-            cap = e["budget"]["max_episode_tokens"]
-            if not cap:
-                raise ValueError("Efficiency shaping requires a predeclared finite generation cap")
-            rewards[i] += successes[i] * (
-                0.05 * max(0.0, min(1.0, 1 - e["primitive_ops"] / 30))
-                - 0.05 * min(1.0, e["output_tokens"] / cap)
-            )
-    return (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+    n = len(episodes)
+    n_solved = sum(1 for s in successes if s == 1)
+    if n_solved == 0:
+        return torch.zeros(n, dtype=torch.float64)
+    if not efficiency_shaping:
+        if n_solved == n:
+            return torch.zeros(n, dtype=torch.float64)
+        rewards = torch.tensor(successes, dtype=torch.float64)
+        return (rewards - rewards.mean()) / (rewards.std(unbiased=False) + 1e-8)
+    rewards = torch.tensor([shaped_reward(e, True) for e in episodes], dtype=torch.float64)
+    centered = rewards - rewards.mean()
+    if n_solved == n:
+        if float(centered.abs().max()) == 0.0:
+            return torch.zeros_like(rewards)
+        # Dr. GRPO gentle efficiency advantage on all-solved groups: fixed denom=0.50, |A| <= 0.25.
+        return (centered / 0.50).clamp(-0.25, 0.25)
+    # Mixed group: floor-clamped std prevents tiny-std gradient blowup while preserving dominance.
+    denom = max(float(rewards.std(unbiased=False)), 0.25)
+    return centered / denom
 
 
-def clipped_policy_loss(new, old, advantage, objective="grpo"):
+def clipped_policy_loss(
+    new,
+    old,
+    advantage,
+    objective="grpo",
+    *,
+    clip_low=None,
+    clip_high=None,
+    return_stats=False,
+):
     log_ratio = new - old
     if objective == "gspo":
         log_ratio = log_ratio.mean()
-    elif objective != "grpo":
+        lo = 0.85 if clip_low is None else float(clip_low)
+        hi = 1.15 if clip_high is None else float(clip_high)
+    elif objective == "grpo":
+        lo = 0.8 if clip_low is None else float(clip_low)
+        hi = 1.2 if clip_high is None else float(clip_high)
+    else:
         raise ValueError("Unknown policy objective")
+    if not (0.0 < lo <= 1.0 <= hi):
+        raise ValueError(f"Invalid clip bounds [{lo}, {hi}]")
     ratio = log_ratio.exp()
-    return -torch.minimum(ratio * advantage, ratio.clamp(0.8, 1.2) * advantage).mean()
+    unclipped = ratio * advantage
+    clipped = ratio.clamp(lo, hi) * advantage
+    loss = -torch.minimum(unclipped, clipped).mean()
+    if not return_stats:
+        return loss
+    is_clipped = ((advantage > 0) & (ratio > hi)) | ((advantage < 0) & (ratio < lo))
+    return loss, dict(clip_fraction=float(is_clipped.detach().float().mean()), mean_ratio=float(ratio.detach().mean()))
 
 
 def sampled_distribution(logits, sampled, start, sampling):
@@ -146,7 +207,7 @@ def sampled_distribution(logits, sampled, start, sampling):
     return scores.log_softmax(-1)
 
 
-def replay_turn(bindings, turn, depth, head_chunk=128):
+def _validate_turn(turn):
     ids, old, prefix = turn["sampled_token_ids"], turn["chosen_logprobs"], turn["prompt_token_ids"]
     if (
         not turn.get("replay_ready")
@@ -157,11 +218,131 @@ def replay_turn(bindings, turn, depth, head_chunk=128):
         or len(prefix) != turn["usage"]["prompt_tokens"]
     ):
         raise ParityError("Incomplete behavior likelihoods or conditioning prefix")
-    device = next(iter(bindings.pi)).device
+    return ids, old, prefix
+
+
+def coalesce_prefix_chains(turns):
+    """Partition replayable turns into minimal contiguous prefix chains.
+
+    Turn k+1 extends the current chain iff turn[k].prompt_token_ids + turn[k].sampled_token_ids
+    is a bit-exact prefix of turn[k+1].prompt_token_ids.
+    """
+    if not turns:
+        return []
+    chains = []
+    current = []
+    prev_full = None
+    for turn in turns:
+        ids, _, prefix = _validate_turn(turn)
+        if prev_full is not None and len(prefix) >= len(prev_full) and prefix[: len(prev_full)] == prev_full:
+            current.append(turn)
+        else:
+            if current:
+                chains.append(current)
+            current = [turn]
+        prev_full = prefix + ids
+    if current:
+        chains.append(current)
+    return chains
+
+
+def chain_input_ids(chain):
+    """Exact token prefix fed to the causal backbone for a coalesced chain."""
+    if not chain:
+        raise ValueError("Prefix chain must be nonempty")
+    last = chain[-1]
+    return last["prompt_token_ids"] + last["sampled_token_ids"][:-1]
+
+
+def _ids_key(ids):
+    if isinstance(ids, torch.Tensor):
+        flat = ids.detach().cpu().reshape(-1).to(torch.int64).contiguous()
+        raw = flat.numpy().tobytes()
+    else:
+        raw = torch.tensor(ids, dtype=torch.int64).numpy().tobytes()
+    return hashlib.sha256(raw).hexdigest()
+
+
+def extract_chain_anchors(wrapper, groups, *, anchor_dir=None, anchor_dtype=None):
+    """Extract frozen Prelude anchors once per unique coalesced chain under no_grad."""
+    anchor_map = {}
+    device = next(wrapper.text_model.layers[0].parameters()).device
+    if anchor_dir is not None:
+        Path(anchor_dir).mkdir(parents=True, exist_ok=True)
+    was_training = wrapper.training
+    wrapper.eval()
+    try:
+        with torch.no_grad():
+            for group in groups:
+                for episode in group:
+                    for chain in coalesce_prefix_chains(episode["samples"]):
+                        ids = chain_input_ids(chain)
+                        key = _ids_key(ids)
+                        if key in anchor_map:
+                            continue
+                        ids_tensor = torch.tensor([ids], dtype=torch.long, device=device)
+                        anchors = wrapper.extract_prelude_anchors(ids_tensor)
+                        hidden = anchors.hidden_states.detach().cpu()
+                        if anchor_dtype is not None:
+                            hidden = hidden.to(dtype=anchor_dtype)
+                        hidden = hidden.contiguous()
+                        if anchor_dir is not None:
+                            path = Path(anchor_dir) / f"{key}.pt"
+                            atomic_torch(path, hidden)
+                            anchor_map[key] = path
+                        else:
+                            anchor_map[key] = hidden
+                        del anchors, ids_tensor
+    finally:
+        wrapper.train(was_training)
+    return anchor_map
+
+
+def unload_prelude(wrapper):
+    """Free frozen Prelude layers (0..core_start-1) and embed_tokens after anchor extraction."""
+    text = wrapper.text_model
+    core_start = wrapper.loop_config.core_start
+    text.embed_tokens = None
+    for i in range(core_start):
+        text.layers[i] = None
+    wrapper._anchor_trimmed = True
+
+
+def bind_anchor_replay(wrapper, anchor_map):
+    """Bind RLVR replay to pre-extracted Prelude anchors via wrapper.forward_from_anchors."""
+
+    def hidden(ids, depth):
+        key = _ids_key(ids)
+        if key not in anchor_map:
+            raise KeyError(f"Missing precomputed Prelude anchor for sequence key {key}")
+        entry = anchor_map[key]
+        anchor = torch.load(entry, map_location="cpu", weights_only=True) if isinstance(entry, Path) else entry
+        device = next(iter(wrapper.pi.parameters())).device
+        dtype = wrapper.lm_head.weight.dtype
+        return wrapper.forward_from_anchors(
+            anchor.to(device=device, dtype=dtype),
+            num_passes=depth,
+            pi_enabled=True,
+            loop_cd_omega=0.0,
+            use_cache=False,
+            return_logits=False,
+        ).last_hidden_state
+
+    return ReplayBindings(
+        wrapper,
+        hidden,
+        wrapper.lm_head,
+        tuple(wrapper.pi.parameters()),
+        tuple(wrapper.loop.parameters()),
+        wrapper.renderer_hash,
+    )
+
+
+def _project_turn_states(bindings, turn_states, turn, head_chunk=128):
+    ids = turn["sampled_token_ids"]
+    device = turn_states.device
     actions = torch.tensor(ids, dtype=torch.long, device=device)
-    inputs = torch.tensor([prefix + ids[:-1]], dtype=torch.long, device=device)
-    states = bindings.hidden(inputs, depth)[0, len(prefix) - 1 :]
-    if len(states) != len(actions):
+    if len(turn_states) != len(actions):
         raise ValueError("Policy replay trimmed or padded the action positions")
     logps, greedy = [], []
     for start in range(0, len(ids), head_chunk):
@@ -170,13 +351,79 @@ def replay_turn(bindings, turn, depth, head_chunk=128):
             dist = sampled_distribution(bindings.head(hidden), actions, offset, turn["sampling"])
             return dist.gather(1, actions[offset : offset + len(hidden), None]).flatten(), dist.argmax(-1)
 
-        block = states[start : start + head_chunk]
+        block = turn_states[start : start + head_chunk]
         lp, top = (
             checkpoint(project, block, use_reentrant=False) if torch.is_grad_enabled() else project(block)
         )
         logps.append(lp)
         greedy.append(top)
     return torch.cat(logps), torch.cat(greedy)
+
+
+def replay_chain(bindings, chain, depth, head_chunk=128):
+    """Run one causal forward over a coalesced prefix chain and slice hidden states per turn."""
+    if not chain:
+        raise ValueError("Prefix chain must be nonempty")
+    prev_full = None
+    for turn in chain:
+        ids, _, prefix = _validate_turn(turn)
+        if prev_full is not None and (len(prefix) < len(prev_full) or prefix[: len(prev_full)] != prev_full):
+            raise ValueError("Turns do not form a contiguous prefix chain")
+        prev_full = prefix + ids
+    device = next(iter(bindings.pi)).device
+    full_inputs = chain_input_ids(chain)
+    inputs = torch.tensor([full_inputs], dtype=torch.long, device=device)
+    states = bindings.hidden(inputs, depth)[0]
+    if len(states) != len(full_inputs):
+        raise ValueError("Policy replay trimmed or padded the chain hidden states")
+    results = []
+    for turn in chain:
+        p_len = len(turn["prompt_token_ids"])
+        c_len = len(turn["sampled_token_ids"])
+        turn_states = states[p_len - 1 : p_len - 1 + c_len]
+        results.append(_project_turn_states(bindings, turn_states, turn, head_chunk=head_chunk))
+    return results
+
+
+def replay_turn(bindings, turn, depth, head_chunk=128):
+    ids, _, prefix = _validate_turn(turn)
+    device = next(iter(bindings.pi)).device
+    inputs = torch.tensor([prefix + ids[:-1]], dtype=torch.long, device=device)
+    states = bindings.hidden(inputs, depth)[0, len(prefix) - 1 :]
+    return _project_turn_states(bindings, states, turn, head_chunk=head_chunk)
+
+
+@torch.no_grad()
+def compute_reference_logprobs(wrapper, bindings, groups, *, ref_snapshot=None, head_chunk=128):
+    """Compute reference chain log-probabilities with zero extra VRAM via CPU adapter swap."""
+    saved = None
+    was_training = wrapper.training
+    if ref_snapshot is not None:
+        saved = {k: v.detach().cpu().clone() for k, v in wrapper._adapter_tensors().items()}
+        ref_path = Path(ref_snapshot)
+        named = ref_path / "adapter_model.safetensors"
+        if named.exists() and not (ref_path / "adapter.safetensors").exists() and not (ref_path / "pi_adapter.safetensors").exists():
+            wrapper.load_adapters(named)
+        else:
+            wrapper.load_adapters(ref_path)
+    wrapper.eval()
+    ref_map = {}
+    try:
+        for gi, group in enumerate(groups):
+            for ei, episode in enumerate(group):
+                depth = episode["metadata"]["depth"]
+                for ci, chain in enumerate(coalesce_prefix_chains(episode["samples"])):
+                    outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                    ref_map[(gi, ei, ci)] = torch.cat([lp.detach().cpu().float() for lp, _ in outs])
+    finally:
+        if saved is not None:
+            target = wrapper._adapter_tensors()
+            for k, v in saved.items():
+                target[k].copy_(v.to(device=target[k].device, dtype=target[k].dtype))
+            wrapper._cache_owner = object()
+            wrapper._zero_versions.clear()
+        wrapper.train(was_training)
+    return ref_map
 
 
 def read_episode(result_path, *, pool, receipts, renderer_hash):
@@ -232,12 +479,37 @@ def _check_groups(groups, policy, arm):
                 raise ParityError("Stale policy, wrong depth or incomplete collection group")
 
 
+def _kl_penalty_k3(lp, ref_lp):
+    """Unbiased non-negative Schulman k3 KL estimator: exp(log_ref - log_pi) - (log_ref - log_pi) - 1."""
+    log_ratio = (ref_lp.to(device=lp.device, dtype=lp.dtype) - lp).clamp(-20.0, 20.0)
+    return (log_ratio.exp() - log_ratio - 1.0).mean()
+
+
 def train_rlvr_update(
-    bindings, groups, optimizer, *, policy, arm="P", step=0, objective="grpo", efficiency_shaping=False
+    bindings,
+    groups,
+    optimizer,
+    *,
+    policy,
+    arm="P",
+    step=0,
+    objective="grpo",
+    efficiency_shaping=False,
+    clip_low=None,
+    clip_high=None,
+    kl_beta=0.0,
+    ref_logprobs=None,
+    head_chunk=128,
 ):
-    """One on-policy epoch. Calibrate all complete turns on the actual differentiable training path first."""
+    """One on-policy coalesced epoch with single-pass parity gate and rollback before optimizer.step()."""
     if objective not in ("grpo", "gspo"):
         raise ValueError("Unknown policy objective")
+    if kl_beta < 0:
+        raise ValueError("kl_beta must be non-negative")
+    lo = (0.85 if objective == "gspo" else 0.8) if clip_low is None else float(clip_low)
+    hi = (1.15 if objective == "gspo" else 1.2) if clip_high is None else float(clip_high)
+    if not (0.0 < lo <= 1.0 <= hi):
+        raise ValueError(f"Invalid clip bounds [{lo}, {hi}]")
     _check_groups(groups, policy, arm)
     bindings.model.train()
     bindings.model.requires_grad_(False)
@@ -247,6 +519,13 @@ def train_rlvr_update(
     for p in bindings.loop:
         p.requires_grad_(joint)
     optimizer.zero_grad(set_to_none=True)
+
+    signals = [(g, relative_advantages(g, efficiency_shaping)) for g in groups]
+    active_group_indices = {gi for gi, (_, a) in enumerate(signals) if bool(a.any())}
+    mixed_groups = sum(1 for g, _ in signals if 0 < sum(e["reward"] for e in g) < len(g))
+    all_solved_active = sum(
+        1 for gi in active_group_indices if all(e["reward"] == 1 for e in groups[gi])
+    )
     stats = dict(
         objective=objective,
         arm=arm,
@@ -254,65 +533,185 @@ def train_rlvr_update(
         attempts=sum(map(len, groups)),
         solves=sum(e["reward"] for g in groups for e in g),
         groups=len(groups),
+        mixed_groups=mixed_groups,
+        active_groups=len(active_group_indices),
+        all_solved_efficiency_groups=all_solved_active,
+        clip_bounds=[lo, hi],
+        kl_beta=float(kl_beta),
         updated=False,
     )
-    signals = [(g, relative_advantages(g, efficiency_shaping)) for g in groups]
-    mixed = [(g, a) for g, a in signals if bool(a.any())]
-    stats["mixed_groups"] = len(mixed)
-    if not mixed:
+    if not active_group_indices:
         return stats
+
+    ep_chains = {}
+    turns_replayed = 0
+    chains_replayed = 0
+    for gi, group in enumerate(groups):
+        for ei, episode in enumerate(group):
+            chains = coalesce_prefix_chains(episode["samples"])
+            for chain in chains:
+                for t in chain:
+                    old = t["chosen_logprobs"]
+                    if len(t["greedy_ids"]) != len(old) or any(type(i) is not int for i in t["greedy_ids"]):
+                        raise ParityError("Missing pre-parser greedy token IDs")
+                    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in old):
+                        raise ParityError("Nonfinite recorded behavior log-probabilities")
+            ep_chains[(gi, ei)] = chains
+            turns_replayed += len(episode["samples"])
+            chains_replayed += len(chains)
+
     all_new, all_old, all_greedy, all_behavior_greedy = [], [], [], []
-    sequence_logratios = {}
-    for group in groups:
-        for episode in group:
-            sequence_deltas = []
-            for t in episode["samples"]:
-                lp, top = replay_turn(bindings, t, episode["metadata"]["depth"])
-                current = lp.detach().cpu().double()
-                old = torch.as_tensor(t["chosen_logprobs"], dtype=torch.float64)
-                if len(t["greedy_ids"]) != len(old) or any(type(i) is not int for i in t["greedy_ids"]):
-                    raise ParityError("Missing pre-parser greedy token IDs")
-                all_new.append(current)
-                all_old.append(old)
-                all_greedy.append(top.detach().cpu())
-                all_behavior_greedy.extend(t["greedy_ids"])
-                sequence_deltas.append(current - old)
-                del lp, top
-            sequence_logratios[id(episode)] = float(torch.cat(sequence_deltas).mean())
-    stats["parity"] = parity_gate(
-        torch.cat(all_new), torch.cat(all_old), torch.cat(all_greedy), all_behavior_greedy
-    )
     total_loss = 0.0
-    for group, advantages in mixed:
-        for episode, adv in zip(group, advantages.tolist()):
-            n = sum(len(t["chosen_logprobs"]) for t in episode["samples"])
-            weight = 1 / (len(mixed) * len(group))
-            if objective == "gspo":
-                # dL/d(mean log ratio) weights each turn. Release each full-prefix graph after backward.
-                mean_ratio = torch.tensor(
-                    sequence_logratios[id(episode)], requires_grad=True, dtype=torch.float64
-                )
-                loss = clipped_policy_loss(mean_ratio, 0.0, adv, "gspo")
-                (slope,) = torch.autograd.grad(loss, mean_ratio)
-                total_loss += weight * float(loss.detach())
-            for t in episode["samples"]:
-                lp, _ = replay_turn(bindings, t, episode["metadata"]["depth"])
-                old = lp.new_tensor(t["chosen_logprobs"])
-                if objective == "grpo":
-                    loss = clipped_policy_loss(lp, old, adv) * len(lp) / n
+    clip_weighted_sum = 0.0
+    clip_weight_total = 0.0
+    kl_weighted_sum = 0.0
+    kl_token_total = 0
+
+    def record_parity(chain, chain_outputs):
+        for t, (lp_t, top_t) in zip(chain, chain_outputs, strict=True):
+            all_new.append(lp_t.detach().cpu().double())
+            all_old.append(torch.as_tensor(t["chosen_logprobs"], dtype=torch.float64))
+            all_greedy.append(top_t.detach().cpu())
+            all_behavior_greedy.extend(t["greedy_ids"])
+
+    try:
+        for gi, (group, advantages) in enumerate(signals):
+            is_active = gi in active_group_indices
+            weight = (1.0 / (len(active_group_indices) * len(group))) if is_active else 0.0
+            for ei, (episode, adv) in enumerate(zip(group, advantages.tolist())):
+                chains = ep_chains[(gi, ei)]
+                depth = episode["metadata"]["depth"]
+                n = sum(len(t["chosen_logprobs"]) for t in episode["samples"])
+                if not is_active or (adv == 0.0 and kl_beta == 0.0):
+                    with torch.no_grad():
+                        for chain in chains:
+                            outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                            record_parity(chain, outs)
+                            del outs
+                    continue
+                if objective == "gspo" and len(chains) == 1:
+                    chain = chains[0]
+                    outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                    record_parity(chain, outs)
+                    lp = torch.cat([x[0] for x in outs])
+                    old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
+                    loss, cstats = clipped_policy_loss(
+                        lp, old, adv, "gspo", clip_low=lo, clip_high=hi, return_stats=True
+                    )
+                    clip_weighted_sum += cstats["clip_fraction"]
+                    clip_weight_total += 1.0
+                    if kl_beta > 0.0:
+                        ref_lp = (
+                            ref_logprobs[(gi, ei, 0)]
+                            if ref_logprobs is not None and (gi, ei, 0) in ref_logprobs
+                            else old
+                        )
+                        kl = _kl_penalty_k3(lp, ref_lp)
+                        kl_weighted_sum += float(kl.detach()) * len(lp)
+                        kl_token_total += len(lp)
+                        loss = loss + kl_beta * kl
                     total_loss += weight * float(loss.detach())
+                    (weight * loss).backward()
+                    del outs, lp, old, loss
+                elif objective == "gspo":
+                    # Forked multi-chain episode: get full-episode mean log-ratio under no_grad, then backprop per chain.
+                    with torch.no_grad():
+                        seq_deltas = []
+                        for chain in chains:
+                            outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                            for t, (lp_t, _) in zip(chain, outs, strict=True):
+                                seq_deltas.append(
+                                    lp_t.detach().cpu().double()
+                                    - torch.as_tensor(t["chosen_logprobs"], dtype=torch.float64)
+                                )
+                            del outs
+                    mean_ratio = torch.tensor(
+                        float(torch.cat(seq_deltas).mean()), requires_grad=True, dtype=torch.float64
+                    )
+                    seq_loss, cstats = clipped_policy_loss(
+                        mean_ratio, 0.0, adv, "gspo", clip_low=lo, clip_high=hi, return_stats=True
+                    )
+                    (slope,) = torch.autograd.grad(seq_loss, mean_ratio)
+                    total_loss += weight * float(seq_loss.detach())
+                    clip_weighted_sum += cstats["clip_fraction"]
+                    clip_weight_total += 1.0
+                    for ci, chain in enumerate(chains):
+                        outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                        record_parity(chain, outs)
+                        lp = torch.cat([x[0] for x in outs])
+                        loss_c = lp.sum() * (float(slope) / n)
+                        if kl_beta > 0.0:
+                            old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
+                            ref_lp = (
+                                ref_logprobs[(gi, ei, ci)]
+                                if ref_logprobs is not None and (gi, ei, ci) in ref_logprobs
+                                else old
+                            )
+                            kl = _kl_penalty_k3(lp, ref_lp)
+                            kl_weighted_sum += float(kl.detach()) * len(lp)
+                            kl_token_total += len(lp)
+                            kl_term = kl_beta * kl * (len(lp) / n)
+                            total_loss += weight * float(kl_term.detach())
+                            loss_c = loss_c + kl_term
+                        (weight * loss_c).backward()
+                        del outs, lp, loss_c
                 else:
-                    loss = lp.sum() * (float(slope) / n)
-                (weight * loss).backward()
-    params = [*bindings.pi, *(bindings.loop if joint else ())]
-    for name, group in [("Pi", bindings.pi), ("loop", bindings.loop if joint else ())]:
-        if group and not any(p.grad is not None and torch.count_nonzero(p.grad) for p in group):
-            raise FloatingPointError(f"No policy gradient reached {name}")
-    norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True))
-    if not math.isfinite(total_loss):
-        raise FloatingPointError("Nonfinite grouped policy loss")
-    optimizer.step()
-    stats.update(updated=True, loss=total_loss, gradient_norm=norm)
+                    for ci, chain in enumerate(chains):
+                        outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                        record_parity(chain, outs)
+                        lp = torch.cat([x[0] for x in outs])
+                        old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
+                        loss_c, cstats = clipped_policy_loss(
+                            lp, old, adv, "grpo", clip_low=lo, clip_high=hi, return_stats=True
+                        )
+                        clip_weighted_sum += cstats["clip_fraction"] * len(lp)
+                        clip_weight_total += float(len(lp))
+                        if kl_beta > 0.0:
+                            ref_lp = (
+                                ref_logprobs[(gi, ei, ci)]
+                                if ref_logprobs is not None and (gi, ei, ci) in ref_logprobs
+                                else old
+                            )
+                            kl = _kl_penalty_k3(lp, ref_lp)
+                            kl_weighted_sum += float(kl.detach()) * len(lp)
+                            kl_token_total += len(lp)
+                            loss_c = loss_c + kl_beta * kl
+                        scaled = loss_c * (len(lp) / n)
+                        total_loss += weight * float(scaled.detach())
+                        (weight * scaled).backward()
+                        del outs, lp, old, loss_c, scaled
+
+        all_new_t = torch.cat(all_new)
+        all_old_t = torch.cat(all_old)
+        all_greedy_t = torch.cat(all_greedy)
+        mean_logp_bias = float((all_new_t - all_old_t).mean())
+        stats["mean_logp_bias"] = mean_logp_bias
+        stats["parity"] = parity_gate(all_new_t, all_old_t, all_greedy_t, all_behavior_greedy)
+
+        params = [*bindings.pi, *(bindings.loop if joint else ())]
+        for name, group in [("Pi", bindings.pi), ("loop", bindings.loop if joint else ())]:
+            if group and not any(p.grad is not None and torch.count_nonzero(p.grad) for p in group):
+                raise FloatingPointError(f"No policy gradient reached {name}")
+        norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True))
+        if not math.isfinite(total_loss):
+            raise FloatingPointError("Nonfinite grouped policy loss")
+        optimizer.step()
+    except BaseException:
+        optimizer.zero_grad(set_to_none=True)
+        raise
+
+    clip_fraction = (clip_weighted_sum / clip_weight_total) if clip_weight_total > 0 else 0.0
+    mean_kl = (kl_weighted_sum / kl_token_total) if kl_token_total > 0 else 0.0
+    stats.update(
+        updated=True,
+        loss=total_loss,
+        gradient_norm=norm,
+        grad_norm=norm,
+        clip_fraction=clip_fraction,
+        mean_kl=mean_kl,
+        turns_replayed=turns_replayed,
+        chains_replayed=chains_replayed,
+    )
     return stats
 
 

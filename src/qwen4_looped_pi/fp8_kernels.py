@@ -1,9 +1,12 @@
-"""Frozen Qwen4 expert storage, bounded backward replay and GDN time windows."""
+"""Frozen Qwen4 expert storage, bounded backward replay, chunked QSA and GDN time windows."""
 
+import importlib
 import json
+import math
 import re
 from collections import defaultdict
 from pathlib import Path
+from types import MethodType
 
 import torch
 import torch.nn.functional as F
@@ -12,6 +15,318 @@ from torch import nn
 from torch.utils.checkpoint import checkpoint
 
 from .config import FP8_MODEL, FP8_REVISION
+
+
+_FLA_GVA_NEEDS_EXPAND = None
+
+
+def fla_chunk_gdn_available(device=None) -> bool:
+    """Return True when flash-linear-attention's chunk GDN kernel is usable on the target CUDA device."""
+    if device is None:
+        if not torch.cuda.is_available():
+            return False
+    else:
+        if torch.device(device).type != "cuda":
+            return False
+    try:
+        mod = importlib.import_module("fla.ops.gated_delta_rule")
+        return callable(getattr(mod, "chunk_gated_delta_rule", None))
+    except Exception:
+        return False
+
+
+def _call_chunk_gated_delta_rule(
+    chunk_fn,
+    q,
+    k,
+    v,
+    *,
+    g,
+    beta,
+    initial_state,
+    output_final_state=True,
+    use_qk_l2norm_in_kernel=True,
+    default_fn=None,
+):
+    """Invoke chunk GDN safely when H_k != H_v (GVA), expanding q/k if fla rejects GVA."""
+    global _FLA_GVA_NEEDS_EXPAND
+    is_gva = q.shape[2] != v.shape[2]
+    is_default = default_fn is not None and chunk_fn is default_fn
+    if is_gva:
+        if v.shape[2] % q.shape[2] != 0:
+            raise ValueError(f"GDN value heads ({v.shape[2]}) must be a multiple of key heads ({q.shape[2]})")
+        ratio = v.shape[2] // q.shape[2]
+        if is_default and _FLA_GVA_NEEDS_EXPAND is True:
+            q = q.repeat_interleave(ratio, dim=2)
+            k = k.repeat_interleave(ratio, dim=2)
+            return chunk_fn(
+                q,
+                k,
+                v,
+                g=g,
+                beta=beta,
+                initial_state=initial_state,
+                output_final_state=output_final_state,
+                use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            )
+    try:
+        return chunk_fn(
+            q,
+            k,
+            v,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+    except (AssertionError, ValueError, RuntimeError):
+        if not is_gva:
+            raise
+        ratio = v.shape[2] // q.shape[2]
+        out = chunk_fn(
+            q.repeat_interleave(ratio, dim=2),
+            k.repeat_interleave(ratio, dim=2),
+            v,
+            g=g,
+            beta=beta,
+            initial_state=initial_state,
+            output_final_state=output_final_state,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+        )
+        if is_default:
+            _FLA_GVA_NEEDS_EXPAND = True
+        return out
+
+
+def chunked_qsa_gather_attention(
+    query_states,
+    key_states,
+    value_states,
+    topk_indices,
+    *,
+    scaling,
+    q_chunk_size=512,
+    dropout=0.0,
+    training=False,
+    enforce_causal=True,
+    checkpoint_chunks=True,
+):
+    """Exact differentiable query-chunked top-k gather sparse attention without dense [B,1,S,S] masks."""
+    if q_chunk_size < 1:
+        raise ValueError("q_chunk_size must be positive")
+    batch, num_q_heads, q_len, head_dim = query_states.shape
+    _, num_kv_heads, kv_len, _ = key_states.shape
+    if num_q_heads % num_kv_heads != 0:
+        raise ValueError("Query heads must be divisible by KV heads")
+    num_kv_groups = num_q_heads // num_kv_heads
+    q_offset = kv_len - q_len
+
+    k_flat = key_states.transpose(1, 2).reshape(batch * kv_len, num_kv_heads, head_dim)
+    v_flat = value_states.transpose(1, 2).reshape(batch * kv_len, num_kv_heads, head_dim)
+    batch_offsets = torch.arange(batch, device=query_states.device, dtype=torch.long)[:, None, None] * kv_len
+
+    def run_chunk(q_c, k_f, v_f, idx_c, q_start):
+        c_len = q_c.shape[2]
+        idx_long = idx_c.long()
+        valid = (idx_long >= 0) & (idx_long < kv_len)
+        if enforce_causal:
+            q_pos = torch.arange(q_start, q_start + c_len, device=idx_long.device, dtype=torch.long) + q_offset
+            valid = valid & (idx_long <= q_pos[None, :, None])
+        valid_cols = valid.any(dim=(0, 1))
+        if not bool(valid_cols.any()):
+            return q_c.transpose(1, 2) * 0.0
+        idx_sel = idx_long[:, :, valid_cols]
+        valid_sel = valid[:, :, valid_cols]
+        safe_idx = idx_sel.clamp(0, kv_len - 1)
+        flat_idx = (safe_idx + batch_offsets).reshape(-1)
+        k_eff = idx_sel.shape[-1]
+
+        k_g = k_f.index_select(0, flat_idx).view(batch, c_len, k_eff, num_kv_heads, head_dim).transpose(2, 3)
+        v_g = v_f.index_select(0, flat_idx).view(batch, c_len, k_eff, num_kv_heads, head_dim).transpose(2, 3)
+        q_g = q_c.view(batch, num_kv_heads, num_kv_groups, c_len, head_dim).permute(0, 3, 1, 2, 4)
+
+        scores = torch.matmul(q_g, k_g.transpose(-1, -2)).float() * scaling
+        valid_mask = valid_sel[:, :, None, None, :]
+        has_valid = valid_mask.any(dim=-1, keepdim=True)
+        scores = scores.masked_fill(~valid_mask, float("-inf"))
+        scores = torch.where(has_valid, scores, torch.zeros_like(scores))
+        weights = F.softmax(scores, dim=-1, dtype=torch.float32)
+        weights = torch.where(has_valid, weights, torch.zeros_like(weights)).to(q_c.dtype)
+        if dropout > 0.0 and training:
+            weights = F.dropout(weights, p=dropout, training=True)
+        out = torch.matmul(weights, v_g)
+        return out.reshape(batch, c_len, num_q_heads, head_dim)
+
+    outputs = []
+    use_ckpt = (
+        checkpoint_chunks
+        and torch.is_grad_enabled()
+        and (query_states.requires_grad or k_flat.requires_grad or v_flat.requires_grad)
+    )
+    for start in range(0, q_len, q_chunk_size):
+        end = min(start + q_chunk_size, q_len)
+        q_c = query_states[:, :, start:end, :]
+        idx_c = topk_indices[:, start:end, :]
+        if use_ckpt:
+            out_c = checkpoint(run_chunk, q_c, k_flat, v_flat, idx_c, start, use_reentrant=False)
+        else:
+            out_c = run_chunk(q_c, k_flat, v_flat, idx_c, start)
+        outputs.append(out_c)
+    return outputs[0] if len(outputs) == 1 else torch.cat(outputs, dim=1)
+
+
+def _chunked_indexer_forward(self, hidden_states, position_embeddings, attention_mask, cache=None, **kwargs):
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        apply_rotary_pos_emb,
+        prepare_compression_groups,
+        select_topk_indices,
+    )
+
+    if cache is None and "past_key_values" in kwargs:
+        cache = kwargs.pop("past_key_values")
+    chunk_size = getattr(self, "_qsa_indexer_chunk_size", 2048)
+    with torch.no_grad():
+        batch_size, seq_length, _ = hidden_states.shape
+        hidden_shape = (batch_size, seq_length, -1, self.index_head_dim)
+        group_size = self.compress_ratio
+        tail = cache.get_compression_tail(self.layer_idx) if cache is not None else None
+
+        cos, sin = position_embeddings
+        qk = self.index_qk_proj(hidden_states)
+        q, k = torch.split(
+            qk, [self.index_n_heads * self.index_head_dim, self.index_kv_heads * self.index_head_dim], dim=-1
+        )
+
+        q = self.q_layernorm(q.reshape(*hidden_shape))
+        q = apply_rotary_pos_emb(q, cos=cos, sin=sin, unsqueeze_dim=2)
+        k = k.reshape(*hidden_shape).squeeze(2)
+
+        rope_dim = cos.shape[-1]
+        states = torch.cat((k, cos.expand(batch_size, -1, -1), sin.expand(batch_size, -1, -1)), dim=-1)
+        groups, tail = prepare_compression_groups(states, attention_mask, group_size=group_size, tail=tail)
+        keys, cos_groups, sin_groups = groups.split([self.index_head_dim, rope_dim, rope_dim], dim=-1)
+
+        k = self.k_layernorm(keys.float().mean(dim=2).to(k.dtype))
+        k = apply_rotary_pos_emb(
+            k.unsqueeze(2), cos=cos_groups[:, :, 0], sin=sin_groups[:, :, 0], unsqueeze_dim=2
+        ).squeeze(2)
+
+        if cache is not None:
+            k = cache.update_compressed_states(
+                k, self.layer_idx, attention_mask, seq_length, group_size=group_size, tail=tail, groups=groups
+            )
+
+        attn_mask_2d = torch.atleast_2d(attention_mask)
+        counts = attn_mask_2d[:, -(seq_length + 1) :, None]
+        increments = counts.diff(dim=1)
+        query_counts = counts[:, 1:].masked_fill(increments == 0, 0)
+        sequence_starts = torch.where(increments > 1, query_counts - 1, 0).cummax(dim=1)[0]
+        first_group = sequence_starts // group_size
+        complete_groups = query_counts // group_size
+
+        candidates = torch.arange(k.shape[1], device=q.device)
+        offsets = torch.arange(group_size, device=q.device)
+        group_budget = self.token_budget // group_size
+        k_t = k.transpose(-1, -2).float().unsqueeze(1)
+        denom = math.sqrt(self.index_head_dim)
+
+        topk_chunks = []
+        for start in range(0, seq_length, chunk_size):
+            end = min(start + chunk_size, seq_length)
+            scores = torch.matmul(q[:, start:end].float(), k_t)
+            scores = scores.relu().sum(dim=-2) / denom
+            invalid = (candidates < first_group[:, start:end]) | (candidates >= complete_groups[:, start:end])
+            scores = scores.masked_fill(invalid, float("-inf"))
+            selected_groups = select_topk_indices(scores, group_budget)
+            indices = (selected_groups[..., None] * group_size + offsets).flatten(-2).clamp_min(-1)
+            if indices.shape[-1] < self.token_budget:
+                indices = F.pad(indices, (0, self.token_budget - indices.shape[-1]), value=-1)
+            tail_ranks = complete_groups[:, start:end] * group_size + offsets[:-1]
+            indices = torch.cat(
+                (indices, tail_ranks.masked_fill(tail_ranks >= query_counts[:, start:end], -1)), dim=-1
+            )
+            kv_idx = (
+                torch.searchsorted(attn_mask_2d, indices.flatten(1), right=True, out_int32=True).reshape_as(
+                    indices
+                )
+                - 1
+                + attn_mask_2d[0, 0]
+            )
+            topk_chunks.append(kv_idx)
+        return topk_chunks[0] if len(topk_chunks) == 1 else torch.cat(topk_chunks, dim=1)
+
+
+def _chunked_qsa_attention_forward(
+    self, hidden_states, position_embeddings, attention_mask=None, cache=None, **kwargs
+):
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import apply_rotary_pos_emb
+
+    if cache is None and "past_key_values" in kwargs:
+        cache = kwargs.pop("past_key_values")
+    input_shape = hidden_states.shape[:-1]
+    hidden_shape = (*input_shape, -1, self.head_dim)
+
+    query_states, gate = torch.chunk(
+        self.q_proj(hidden_states).view(*input_shape, -1, self.head_dim * 2), 2, dim=-1
+    )
+    gate = gate.reshape(*input_shape, -1)
+
+    query_states = self.q_norm(query_states.view(hidden_shape)).transpose(1, 2)
+    key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+    value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+
+    cos, sin = position_embeddings
+    query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
+
+    if cache is not None:
+        key_states, value_states = cache.update(key_states, value_states, self.layer_idx, kwargs=kwargs)
+
+    topk_indices = self.indexer(
+        hidden_states=hidden_states,
+        position_embeddings=position_embeddings,
+        attention_mask=attention_mask,
+        cache=cache,
+        **kwargs,
+    )
+
+    attn_output = chunked_qsa_gather_attention(
+        query_states,
+        key_states,
+        value_states,
+        topk_indices,
+        scaling=self.scaling,
+        q_chunk_size=getattr(self, "_qsa_query_chunk_size", 512),
+        dropout=0.0 if not self.training else self.attention_dropout,
+        training=self.training,
+        enforce_causal=True,
+        checkpoint_chunks=True,
+    )
+    attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+    attn_output = attn_output * torch.sigmoid(gate)
+    attn_output = self.o_proj(attn_output)
+    return attn_output, None
+
+
+def patch_chunked_qsa(model, *, q_chunk_size=512, indexer_chunk_size=2048):
+    """Patch Qwen4MoeTextAttention and Qwen4MoeTextQSAIndexer in-place for O(S*K) chunked sparse QSA."""
+    from transformers.models.qwen4_moe.modeling_qwen4_moe import (
+        Qwen4MoeTextAttention,
+        Qwen4MoeTextQSAIndexer,
+    )
+
+    if q_chunk_size < 1 or indexer_chunk_size < 1:
+        raise ValueError("Chunk sizes must be positive")
+    for module in model.modules():
+        if isinstance(module, Qwen4MoeTextQSAIndexer):
+            module._qsa_indexer_chunk_size = indexer_chunk_size
+            module._chunked_qsa_patched = True
+            module.forward = MethodType(_chunked_indexer_forward, module)
+        elif isinstance(module, Qwen4MoeTextAttention):
+            module._qsa_query_chunk_size = q_chunk_size
+            module._chunked_qsa_patched = True
+            module.forward = MethodType(_chunked_qsa_attention_forward, module)
+    return model
 
 
 def _ceildiv(n, d):
@@ -164,10 +479,12 @@ class FrozenFP8ExpertBank(nn.Module):
 
 
 def windowed_gdn_forward(gdn, hidden_states, attention_mask=None, *, window_size=256,
-                         initial_state=None, conv_state=None, return_state=False, checkpoint_windows=True):
+                         initial_state=None, conv_state=None, return_state=False, checkpoint_windows=True,
+                         chunk_fn=None):
     """Differentiable Qwen4 GDN for one document per row, with both boundary states attached."""
     from transformers.models.qwen4_moe.modeling_qwen4_moe import torch_chunk_gated_delta_rule
 
+    active_chunk_fn = torch_chunk_gated_delta_rule if chunk_fn is None else chunk_fn
     batch, length, _ = hidden_states.shape
     if window_size < 1 or length == 0:
         raise ValueError("GDN requires a positive window size and a nonempty sequence")
@@ -197,9 +514,17 @@ def windowed_gdn_forward(gdn, hidden_states, attention_mask=None, *, window_size
         # The released torch chunk rule keeps one terminal matrix per internal chunk.
         # Disable mixed precision for its FP32 triangular solve and matrix updates.
         with torch.autocast(device_type=x.device.type, enabled=False):
-            out, terminal = torch_chunk_gated_delta_rule(
-                q, k, v, g=decay, beta=beta, initial_state=matrix, output_final_state=True,
+            out, terminal = _call_chunk_gated_delta_rule(
+                active_chunk_fn,
+                q,
+                k,
+                v,
+                g=decay,
+                beta=beta,
+                initial_state=matrix,
+                output_final_state=True,
                 use_qk_l2norm_in_kernel=True,
+                default_fn=torch_chunk_gated_delta_rule,
             )
         z = gdn.in_proj_z(x).reshape(-1, gdn.head_v_dim)
         out = gdn.norm(out.reshape_as(z), z).reshape(b, n, -1)
@@ -375,4 +700,5 @@ def load_qwen4_fp8(model_id_or_path=FP8_MODEL, *, revision=None, device="cuda",
     missing = [n for n, t in (*model.named_parameters(), *model.named_buffers()) if t.is_meta]
     if missing:
         raise ValueError(f"Missing text tensors: {missing[:10]}")
+    patch_chunked_qsa(model)
     return model.requires_grad_(False).eval()

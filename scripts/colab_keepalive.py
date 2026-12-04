@@ -23,7 +23,14 @@ def main() -> int:
             "gpu=subprocess.check_output('nvidia-smi --query-gpu=utilization.gpu,memory.used --format=csv,noheader', shell=True, text=True).strip(); "
             "print(f'[hb {time.strftime(\"%H:%M:%S\")}] {gpu}', flush=True)"
         )
-        r = subprocess.run(["colab", "exec", "-s", args.session, "--timeout", "45"], input=code, text=True, capture_output=True)
+        try:
+            r = subprocess.run(["colab", "exec", "-s", args.session, "--timeout", "45"], input=code, text=True, capture_output=True, timeout=70)
+        except subprocess.TimeoutExpired:
+            ts = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
+            consec_fail += 1
+            print(f"[{ts}] Host subprocess timeout ({consec_fail}), retrying...", flush=True)
+            time.sleep(args.interval)
+            continue
         ts = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
         if r.returncode != 0:
             err = (r.stderr + " " + r.stdout).strip()

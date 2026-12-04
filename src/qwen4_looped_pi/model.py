@@ -24,7 +24,7 @@ from .config import (
     BASE_MODEL, BASE_REVISION, FP8_MODEL, FP8_REVISION, GDN_PROJECTIONS, MLP_SITES,
     QSA_PROJECTIONS, LoopedQwen4Config, ProfileManifest,
 )
-from .fp8_kernels import windowed_gdn_forward
+from .fp8_kernels import fla_chunk_gdn_available, windowed_gdn_forward
 from .loop_modules import HCCrossPassMixer, HCWorkspaceEntry, HorizonLoRA, PiLoRA, apply_loop_cd_hidden
 
 
@@ -176,13 +176,12 @@ def _atomic(path, write):
 
 
 class LoopedQwen4MoeWrapper(nn.Module):
-    def __init__(self, base_model, config=None, *, gradient_checkpointing=True, gdn_window_size=256,
+    def __init__(self, base_model, config=None, *, gradient_checkpointing=True, gdn_window_size=None,
                  base_model_id=None, base_revision=None, renderer_hash="", cache_factory=DynamicCache):
         super().__init__()
         self.base_model = base_model.requires_grad_(False)
         self.loop_config = config if config is not None else LoopedQwen4Config()
         self.gradient_checkpointing = gradient_checkpointing
-        self.gdn_window_size = gdn_window_size
         self.cache_factory = cache_factory
         for path in ("", "model", "model.language_model", "language_model"):
             try:
@@ -218,6 +217,12 @@ class LoopedQwen4MoeWrapper(nn.Module):
 
         self.loop = nn.Module()
         first_device = next(text.layers[c.core_start].parameters()).device
+        if gdn_window_size is None:
+            self.gdn_window_size = 4096 if fla_chunk_gdn_available(first_device) else 256
+        else:
+            if gdn_window_size < 1:
+                raise ValueError("gdn_window_size must be positive")
+            self.gdn_window_size = int(gdn_window_size)
         self.loop.entry = HCWorkspaceEntry(c.hidden_size, c.hc_count, c.entry_rank).to(device=first_device)
         self.loop.mixers = nn.ModuleDict()
         self.loop.core_lora, self.loop.coda_lora = nn.ModuleDict(), nn.ModuleDict()

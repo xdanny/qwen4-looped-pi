@@ -167,18 +167,23 @@ def portable_episode(path, pool, receipts, renderer, vocab_size):
 
 def parity_for_tied_groups(bindings, groups):
     # The shared trainer skips homogeneous groups before its parity pass. Calibrate even
-    # a no-op block, with the same differentiable replay kernels as a mixed block.
+    # a no-op block using coalesced chains on the same replay path.
     current, old, greedy, old_greedy = [], [], [], []
     for group in groups:
         for episode in group:
-            for t in episode["samples"]:
-                lp, top = rlvr.replay_turn(bindings, t, episode["metadata"]["depth"])
-                current.append(lp.detach().cpu().double())
-                greedy.append(top.detach().cpu())
-                old.extend(t["chosen_logprobs"])
-                old_greedy.extend(t["greedy_ids"])
-                del lp, top
-    return rlvr.parity_gate(torch.cat(current), old, torch.cat(greedy), old_greedy)
+            depth = episode["metadata"]["depth"]
+            for chain in rlvr.coalesce_prefix_chains(episode["samples"]):
+                outs = rlvr.replay_chain(bindings, chain, depth)
+                for t, (lp, top) in zip(chain, outs, strict=True):
+                    current.append(lp.detach().cpu().double())
+                    greedy.append(top.detach().cpu())
+                    old.extend(t["chosen_logprobs"])
+                    old_greedy.extend(t["greedy_ids"])
+                del outs
+    current_t = torch.cat(current)
+    old_t = torch.as_tensor(old, dtype=torch.float64)
+    parity = rlvr.parity_gate(current_t, old_t, torch.cat(greedy), old_greedy)
+    return parity, float((current_t - old_t).mean())
 
 
 def clipped_norm(params):
@@ -227,8 +232,12 @@ def update(args, path, output):
             provenance.add(evidence)
         groups.append(group)
     rlvr._check_groups(groups, policy, args.arm)
-    state_path = args.snapshot / "trainer.pt"
-    state = torch.load(state_path, weights_only=True, map_location="cpu") if state_path.exists() else None
+    state_source = None
+    if args.optimizer_state is not None and args.optimizer_state.is_file():
+        state_source = args.optimizer_state
+    elif (args.snapshot / "trainer.pt").exists():
+        state_source = args.snapshot / "trainer.pt"
+    state = torch.load(state_source, weights_only=True, map_location="cpu") if state_source else None
     resume = state is not None and state["arm"] == args.arm
     if resume and (
         state["cursor"] != batch["start_cursor"]
@@ -252,20 +261,49 @@ def update(args, path, output):
         carry_suppressed=False,
         loop_cd_omega=0.0,
     )
-    bindings = rlvr.bind_replay(wrapper)
+
+    should_unload = args.unload_prelude if args.unload_prelude is not None else cuda
+    vram_after_unload = 0
+    if should_unload:
+        anchor_map = rlvr.extract_chain_anchors(
+            wrapper,
+            groups,
+            anchor_dir=args.anchor_dir,
+            anchor_dtype=torch.bfloat16 if cuda else None,
+        )
+        rlvr.unload_prelude(wrapper)
+        release_memory(cuda)
+        vram_after_unload = torch.cuda.memory_allocated() if cuda else 0
+        bindings = rlvr.bind_anchor_replay(wrapper, anchor_map)
+    else:
+        bindings = rlvr.bind_replay(wrapper)
+
     optimizer = torch.optim.AdamW(
         [
-            {"params": bindings.pi, "lr": 2e-5 if args.arm == "LP" else 1e-5},
-            {"params": bindings.loop, "lr": 3e-6},
+            {"params": bindings.pi, "lr": args.pi_lr},
+            {"params": bindings.loop, "lr": args.loop_lr},
         ],
-        weight_decay=0,
+        betas=(0.9, 0.95),
+        weight_decay=0.0,
     )
     step = state["step"] if resume else 0
     if resume:
         optimizer.load_state_dict(state["optimizer"])
+        # Re-apply current CLI learning rates so cosine schedules take effect across blocks.
+        optimizer.param_groups[0]["lr"] = args.pi_lr
+        optimizer.param_groups[1]["lr"] = args.loop_lr
     if state:
         rlvr.restore_rng(state["rng"])
     del state
+
+    ref_logprobs = None
+    if args.kl_beta > 0.0:
+        ref_logprobs = rlvr.compute_reference_logprobs(
+            wrapper, bindings, groups, ref_snapshot=args.ref_snapshot
+        )
+
+    clip_low = args.gspo_clip_low if args.objective == "gspo" else args.grpo_clip_low
+    clip_high = args.gspo_clip_high if args.objective == "gspo" else args.grpo_clip_high
     stats = rlvr.train_rlvr_update(
         bindings,
         groups,
@@ -275,14 +313,32 @@ def update(args, path, output):
         step=step,
         objective=args.objective,
         efficiency_shaping=args.efficiency_shaping,
+        clip_low=clip_low,
+        clip_high=clip_high,
+        kl_beta=args.kl_beta,
+        ref_logprobs=ref_logprobs,
     )
     if not stats["updated"]:
-        stats.update(parity=parity_for_tied_groups(bindings, groups), loss=None, gradient_norm=0.0)
+        tied_parity, tied_bias = parity_for_tied_groups(bindings, groups)
+        stats.update(
+            parity=tied_parity,
+            mean_logp_bias=tied_bias,
+            clip_fraction=0.0,
+            mean_kl=0.0,
+            loss=None,
+            gradient_norm=0.0,
+            grad_norm=0.0,
+        )
     stats.update(
         gradient_norms_after_clip={"pi": clipped_norm(bindings.pi), "loop": clipped_norm(bindings.loop)},
         provenance=sorted(provenance),
         parent_policy=policy,
         step=step + int(stats["updated"]),
+        pi_lr=args.pi_lr,
+        loop_lr=args.loop_lr,
+        kl_beta=args.kl_beta,
+        prelude_unloaded=should_unload,
+        vram_after_prelude_unload_bytes=vram_after_unload,
         peak_vram_bytes=torch.cuda.max_memory_allocated() if cuda else 0,
         peak_reserved_bytes=torch.cuda.max_memory_reserved() if cuda else 0,
         update_seconds=time.monotonic() - start,
@@ -297,6 +353,11 @@ def update(args, path, output):
         stats=stats,
         arm=args.arm,
     )
+    if args.optimizer_state is not None:
+        args.optimizer_state.parent.mkdir(parents=True, exist_ok=True)
+        tmp_opt = args.optimizer_state.with_suffix(args.optimizer_state.suffix + ".tmp")
+        shutil.copyfile(output / "trainer.pt", tmp_opt)
+        tmp_opt.replace(args.optimizer_state)
     return stats
 
 
@@ -319,6 +380,37 @@ def main(argv=None):
     p.add_argument("--arm", choices=("P", "LP"), required=True)
     p.add_argument("--objective", choices=("grpo", "gspo"), default="grpo")
     p.add_argument("--efficiency-shaping", action="store_true")
+    p.add_argument("--gspo-clip-low", type=float, default=0.85, help="Lower GSPO sequence ratio clip bound")
+    p.add_argument("--gspo-clip-high", type=float, default=1.15, help="Upper GSPO sequence ratio clip bound")
+    p.add_argument("--grpo-clip-low", type=float, default=0.8, help="Lower GRPO token ratio clip bound")
+    p.add_argument("--grpo-clip-high", type=float, default=1.2, help="Upper GRPO token ratio clip bound")
+    p.add_argument("--pi-lr", type=float, default=2e-5, help="Learning rate for Pi QSA LoRA parameters")
+    p.add_argument("--loop-lr", type=float, default=3e-6, help="Learning rate for Loop adapter parameters")
+    p.add_argument("--kl-beta", type=float, default=0.0, help="Optional KL regularization coefficient")
+    p.add_argument(
+        "--ref-snapshot",
+        type=Path,
+        default=None,
+        help="Reference snapshot for --kl-beta > 0 (defaults to --snapshot)",
+    )
+    p.add_argument(
+        "--optimizer-state",
+        type=Path,
+        default=None,
+        help="Optional persistent trainer/optimizer state (.pt) carried across alternating Colab blocks",
+    )
+    p.add_argument(
+        "--unload-prelude",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Extract Prelude anchors under no_grad and free Prelude layers before backward (default: on for qwen4_fp8)",
+    )
+    p.add_argument(
+        "--anchor-dir",
+        type=Path,
+        default=None,
+        help="Optional scratch directory to spill extracted Prelude anchors to disk instead of CPU RAM",
+    )
     args = p.parse_args(argv)
     if args.mode == "toy":
         torch.set_num_threads(1)

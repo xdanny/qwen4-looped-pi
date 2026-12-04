@@ -3,6 +3,7 @@ import os
 import subprocess
 import threading
 import urllib.request
+from collections import Counter
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
@@ -64,7 +65,7 @@ def reference_site(raw, i, p, T, pi, site, x):
     use_pi = pi and i in PI_LAYERS and site.startswith("self_attn.")
     if not loop and not use_pi:
         return None
-    y = torch.zeros(*x.shape[:-1], 5)
+    y = 0
     if loop:
         key = f"loop.{'core_lora' if i < 28 else 'coda_lora'}.{i}.{site}."
         z = F.linear(x, raw[key + "A"])
@@ -444,7 +445,7 @@ def test_mlx_decoder_prefill_decode_and_cache_ownership(make_loop):
         assert fused.layers[i].self_attn.groups[0].base is fused.layers[i + 16].self_attn.groups[0].base
 
 
-@pytest.mark.parametrize("bits", [None, 4, 6, 8])
+@pytest.mark.parametrize("bits", [None, 4, 5, 6, 8])
 def test_native_and_fused_adapted_projection_slices(bits, monkeypatch):
     mx = pytest.importorskip("mlx.core")
     import mlx.nn as nn
@@ -488,6 +489,10 @@ def test_native_and_fused_adapted_projection_slices(bits, monkeypatch):
 
 @pytest.mark.parametrize("T", [2, 3])
 def test_exact_turn_reuse_matches_cold_logits_state_and_tokens(make_loop, monkeypatch, T):
+    assert_exact_turn_reuse(make_loop(T, fuse=True), monkeypatch)
+
+
+def assert_exact_turn_reuse(loop, monkeypatch):
     import mlx.core as mx
     from mlx_lm.models.cache import ArraysCache, KVCache
     from mlx_qwen4_loop.generation import MLXGenerator
@@ -495,7 +500,7 @@ def test_exact_turn_reuse_matches_cold_logits_state_and_tokens(make_loop, monkey
 
     # Force expansion on a branch so some unused KV rows belong to an older generation.
     monkeypatch.setattr(KVCache, "step", 4)
-    loop = make_loop(T, fuse=True)
+
     def array_bytes(x):
         return np.asarray(mx.contiguous(x).view(mx.uint8)).tobytes()
 
@@ -742,7 +747,7 @@ def test_mlx_loads_checkpoint_through_serving_entry_point(tmp_path, monkeypatch,
         if key == "model.layers.1.ple.key_proj.weight":
             qcfg[prefix + key.removesuffix(".weight")] = projection_quant
         if key.endswith(".weight") and key.removesuffix(".weight") in quant_sites:
-            qcfg[prefix + key.removesuffix(".weight")] = table_quant
+            qcfg[prefix + key.removesuffix(".weight")] = {"group_size": table_quant["group_size"]}
         if layout != "per_head":
             if key.endswith(checkpoint._FOLD_ONE):
                 value = value - 1
@@ -780,7 +785,7 @@ def test_mlx_loads_checkpoint_through_serving_entry_point(tmp_path, monkeypatch,
         for i, block in enumerate(arrays):
             stem = path + {"per_head": "", "equal_shards": "shards.", "hf": "shard_"}[layout] + str(i)
             eng[stem + "." + part] = block
-            qcfg[stem] = table_quant
+            qcfg[stem] = {"group_size": table_quant["group_size"]}
     for name, tensors in (("model-00001-of-00002.safetensors", regular), ("model-00002-of-00002.safetensors", eng)):
         mx.save_safetensors(str(tmp_path / name), tensors)
         weight_map.update(dict.fromkeys(tensors, name))
@@ -823,3 +828,125 @@ def test_mlx_loads_checkpoint_through_serving_entry_point(tmp_path, monkeypatch,
         separate_y = separate(ids, cache=separate.make_cache())
         np.testing.assert_allclose(np.array(fused_y), np.array(separate_y), rtol=2e-5, atol=1e-5)
         assert not np.allclose(np.array(fused_y), actual)
+
+
+@pytest.fixture(scope="module")
+def unsloth_checkpoint(tmp_path_factory, raw):
+    mx = pytest.importorskip("mlx.core")
+    import mlx.nn as nn
+    from mlx.utils import tree_flatten
+    from mlx_lm.layers.moe import SwitchLinear
+    from mlx_lm.models.qwen4_exp import Model, ModelArgs
+
+    root = tmp_path_factory.mktemp("unsloth")
+    cfg = {**tiny_text_config(), "hidden_size": 64, "head_dim": 32, "indexer_head_dim": 16,
+           "rope_parameters": {"rope_theta": 10000000.0, "partial_rotary_factor": 0.25},
+           "linear_value_head_dim": 32,
+           "hc_lowrank": 64, "moe_intermediate_size": 64, "shared_expert_intermediate_size": 64,
+           "heads_per_ngram": 8, "ple_embed_dim": 2048}
+    mx.random.seed(410)
+    source = Model(ModelArgs("qwen4_moe", cfg))
+    source.set_dtype(mx.bfloat16)
+    default = {"bits": 4, "group_size": 64, "mode": "affine"}
+    overrides = {}
+
+    def recipe(path, module):
+        if path.endswith("mlp.gate") or not isinstance(module, (nn.Embedding, nn.Linear, SwitchLinear)):
+            return False
+        if path.endswith("switch_mlp.down_proj"):
+            bits = 5
+        elif isinstance(module, SwitchLinear) or ".ngram_embedding." in path:
+            bits = 4
+        else:
+            bits = 8
+        overrides[path] = {**default, "bits": bits}
+        return overrides[path]
+
+    nn.quantize(source, class_predicate=recipe)
+    source.eval()
+    assert Counter(spec["bits"] for spec in overrides.values()) == {4: 96, 5: 40, 8: 526}
+    tensors = dict(tree_flatten(source.parameters()))
+    shard = "model-00001-of-00001.safetensors"
+    mx.save_safetensors(str(root / shard), tensors)
+    index = dict.fromkeys(tensors, shard)
+    # A vision-only shard appears in the Hub index and is never needed for text.
+    index["vision_tower.blocks.0.attn.proj.weight"] = "model-vision.safetensors"
+    (root / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
+    # Keep the loader's release-width check. The test allocates only 64 hidden features.
+    config = {"model_type": "qwen4_moe", "text_config": {**cfg, "hidden_size": 2048},
+              "quantization": {**default, **overrides}}
+    (root / "config.json").write_text(json.dumps(config))
+    return root, source, adapter_for_tiny_base(source, raw)
+
+
+@pytest.mark.parametrize("T", [2, 3])
+def test_unsloth_dynamic_loop_pi_and_exact_turn_cache(unsloth_checkpoint, tmp_path, monkeypatch, T):
+    import mlx.core as mx
+    import mlx.nn as nn
+    from mlx_lm.layers.moe import QuantizedSwitchLinear
+    from mlx_qwen4_loop import BASES, MAC_PRESETS, looped_qwen4_mlx as runtime
+
+    root, source, raw = unsloth_checkpoint
+    requested = []
+
+    def snapshot(repo_id, *, revision, allow_patterns):
+        assert repo_id == "unsloth/Qwen4-35B-A3B-MLX-4bit"
+        assert revision == BASES[repo_id]
+        requested.append(set(allow_patterns))
+        return str(root)
+
+    def reduced_model(args):
+        args.text.hidden_size = source.args.text.hidden_size
+        return type(source)(args)
+
+    monkeypatch.setattr("huggingface_hub.snapshot_download", snapshot)
+    monkeypatch.setattr(runtime, "Model", reduced_model)
+    meta = export_bundle(raw, Policy(T, True, 0.15), tmp_path, {})
+    loop = runtime.load_model(MAC_PRESETS["unsloth-dynamic"], tmp_path)
+    manifests = {"config.json", "model.safetensors.index.json"}
+    assert requested == [manifests, manifests | {"model-00001-of-00001.safetensors"}]
+    assert loop.base.model.embed_tokens.bits == loop.base.lm_head.bits == 8
+    mlp = loop.base.layers[0].mlp
+    assert type(mlp.gate) is nn.Linear and mlp.gate.weight.dtype == mx.bfloat16
+    assert mlp.shared_expert.down_proj.bits == 8
+    for name, bits in (("gate_proj", 4), ("up_proj", 4), ("down_proj", 5)):
+        expert = mlp.switch_mlp[name]
+        assert isinstance(expert, QuantizedSwitchLinear)
+        assert (expert.bits, expert.group_size, expert.weight.dtype) == (bits, 64, mx.uint32)
+
+    down = mlp.switch_mlp.down_proj
+    experts = mx.array([2, 0])
+    inputs = mx.linspace(-0.75, 0.75, 128).reshape(2, 1, 64)
+    dense = mx.dequantize(down.weight[experts], down.scales[experts].astype(mx.float32),
+                          down.biases[experts].astype(mx.float32), group_size=64, bits=5)
+    np.testing.assert_allclose(np.asarray(down(inputs, experts)),
+                               np.asarray(inputs @ dense.swapaxes(-1, -2)), rtol=1e-5, atol=1e-6)
+
+    ple = loop.base.layers[1].ple
+    parts = ple.ple_embedding.table.parts
+    assert len(parts) == 16 and all(isinstance(part["weight"][0], np.memmap) for part in parts)
+    ids = mx.array([[0, 2, 4, 1, 6, 8]])
+    hidden = mx.tile(source.model.embed_tokens(ids), (1, 1, 4))
+    assert mx.array_equal(ple(hidden, ids, mask=ids != 0),
+                          source.layers[1].ple(hidden, ids, mask=ids != 0)).item()
+
+    # Compare the serving forward with the original packed model, native Engram
+    # lookups and separate per-visit LoRA projections.
+    weights = mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
+    reference = runtime.LoopedQwen4MLX(source, meta, weights)
+    actual = loop(ids, cache=loop.make_cache())
+    assert mx.all(mx.isfinite(actual)).item()
+    assert mx.array_equal(actual, reference(ids, cache=reference.make_cache())).item()
+
+    # On a repeated QSA layer both Pi and the pass-specific loop change Q.
+    # Compare the folded BF16 path with the two original FP32 deltas.
+    x = torch.linspace(-0.75, 0.75, 64).to(torch.bfloat16).float().reshape(1, 1, -1)
+    mx_x = mx.array(x.numpy()).astype(mx.bfloat16)
+    base_q = np.asarray(source.layers[15].self_attn.q_proj(mx_x).astype(mx.float32))
+    for p in range(2, T + 1):
+        group = loop.layers[15 + (p - 1) * 16].self_attn.groups[0]
+        assert isinstance(group.base, nn.QuantizedLinear) and group.base.bits == 8
+        expected = base_q + reference_site(raw, 15, p, T, True, "self_attn.q_proj", x).numpy()
+        np.testing.assert_allclose(np.asarray(group(mx_x)[0].astype(mx.float32)), expected, rtol=1e-2, atol=5e-3)
+
+    assert_exact_turn_reuse(loop, monkeypatch)

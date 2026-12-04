@@ -381,7 +381,8 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     base = parser.add_mutually_exclusive_group()
     base.add_argument("--base-model", "--model", help="Pinned Hugging Face ID or local indexed checkpoint")
-    base.add_argument("--preset", choices=MAC_PRESETS, help="Mac unified memory tier (default: 32gb)")
+    base.add_argument("--preset", choices=MAC_PRESETS,
+                      help="Use unsloth-dynamic for 32–48 GB Macs. The default preset is 32gb.")
     parser.add_argument("--model-id", default="qwen4-loop-pi")
     parser.add_argument("--sidecar", type=Path)
     parser.add_argument("--tokenizer-dir", type=Path, help="Local copy of the pinned official tokenizer")

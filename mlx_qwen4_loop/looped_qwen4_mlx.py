@@ -277,6 +277,10 @@ class HostNGramEmbedding(nn.Module):
         super().__init__()
         self.native, self.table = native, table
 
+    @property
+    def eos_token_id(self):
+        return self.native.eos_token_id
+
     def __call__(self, ids, cache=None):
         native = self.native
         n, eos = native.ngram_size, native.eos_token_id
@@ -329,6 +333,12 @@ def load_base(model, engram="mmap"):
     weights, shards, specs, table_scale = {}, defaultdict(dict), {}, 1.0
     qcfg = config.get("quantization") or {}
     default = {k: qcfg[k] for k in ("bits", "group_size", "mode") if k in qcfg}
+
+    def quantization_spec(path):
+        # MLX-VLM keeps the language_model prefix in its per-module overrides.
+        override = qcfg.get(path, qcfg.get("language_model." + path, {}))
+        return default | override if isinstance(override, dict) else override
+
     for filename, names in files.items():
         path = root / filename
         start, hdr = _header(path)
@@ -343,7 +353,7 @@ def load_base(model, engram="mmap"):
                 mm = np.memmap(path, mode="r", dtype=_DTYPES[dtype],
                                offset=start + info["data_offsets"][0], shape=tuple(info["shape"]))
                 shards[shard][part] = (mm.copy() if engram == "ram" else mm, dtype)
-                specs[shard] = qcfg.get(name.rsplit(".", 1)[0], default)
+                specs[shard] = quantization_spec(name.rsplit(".", 1)[0])
             elif name.endswith(".ngram_embedding.weight_scale"):
                 table_scale = tensors[name].item()
             else:
@@ -366,7 +376,7 @@ def load_base(model, engram="mmap"):
     def quantization(path, module):
         if not hasattr(module, "to_quantized") or f"{path}.scales" not in weights:
             return False
-        return qcfg.get(path, qcfg.get("language_model." + path, default))
+        return quantization_spec(path)
 
     if qcfg:
         nn.quantize(base, class_predicate=quantization)

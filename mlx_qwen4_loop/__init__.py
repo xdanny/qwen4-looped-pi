@@ -26,6 +26,7 @@ BASES = {
     "mlx-community/Qwen4-35B-A3B-oQ8e-mtp": "29cb24835d3c523ee1a1ebc70e29a33d450f61c0",
 }
 MAC_PRESETS = {
+    "unsloth-dynamic": "unsloth/Qwen4-35B-A3B-MLX-4bit",
     "32gb": "mlx-community/Qwen4-35B-A3B-4bit-text",
     "48gb": "mlx-community/Qwen4-35B-A3B-6bit-text",
     "64gb": "mlx-community/Qwen4-35B-A3B-8bit",

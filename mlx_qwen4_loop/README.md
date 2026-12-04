@@ -1,6 +1,6 @@
 # Run Qwen4 Looped + Pi on Apple Silicon
 
-Pi connects to the local Qwen4-35B-A3B server at `http://127.0.0.1:8080/v1`. Pick one base for your Mac and one sidecar for the loop depth, Pi weights and LoopCD-Hidden settings. The same sidecar works with all four bases. You can change reasoning effort per request.
+On a 32–48 GB Apple Silicon Mac, use `--preset unsloth-dynamic` with the Looped + Pi sidecar exported for two or three passes. Pi connects to the server at `http://127.0.0.1:8080/v1`. The same sidecar works with each supported base and sets the loop depth, Pi weights and LoopCD-Hidden settings. You can change reasoning effort per request.
 
 ## 1. Export a trained checkpoint
 
@@ -40,19 +40,22 @@ Set `--sidecar` to the exported directory on the Mac. The first launch downloads
 
 ```bash
 python -m mlx_qwen4_loop.serve_mlx \
-  --preset 32gb --sidecar /path/to/qwen4-pi-t2 --metrics
+  --preset unsloth-dynamic --sidecar /path/to/qwen4-pi-t2 --metrics
 ```
+
+Unsloth Dynamic v3.1 keeps the token embeddings, output head, Gated DeltaNet (GDN) and QSA projections, and shared experts at 8 bits. The routed experts use 4-bit gate and up projections and 5-bit down projections. That mix keeps the decoder at 20.94 GiB while preserving 8-bit precision at the attention and shared-expert sites the adapters update. MLX multiplies the packed weights directly. The server uses the exported BF16 LoRA factors to compute each delta in FP32 and adds it to the projection output. [Unsloth quantization config](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit/blob/a24adf00bacd9ff46c46471bc98c6985fca48b9d/config.json)
 
 | Mac memory | Preset | Equivalent `--base-model` | Text decoder weights | Mapped Engram | Pack on disk |
 |---|---|---|---:|---:|---:|
+| 32–48 GB (recommended) | `unsloth-dynamic` | `unsloth/Qwen4-35B-A3B-MLX-4bit` | 20.94 GiB | 10.73 GiB | 32.50 GiB |
 | 32 or 36 GB | `32gb` | `mlx-community/Qwen4-35B-A3B-4bit-text` | 18.39 GiB | 10.73 GiB | 29.11 GiB |
 | 48 GB | `48gb` | `mlx-community/Qwen4-35B-A3B-6bit-text` | 26.54 GiB | 15.50 GiB | 42.04 GiB |
 | 64 GB | `64gb` | `mlx-community/Qwen4-35B-A3B-8bit` | 34.67 GiB | 20.27 GiB | 55.77 GiB |
 | 128 GB | `128gb` | `Qwen/Qwen4-35B-A3B` (BF16) | 65.26 GiB | 38.15 GiB | 105.84 GiB |
 
-These are tensor sizes from the pinned checkpoints. Actual peak memory also includes the sidecar, cache, scratch buffers and resident Engram pages. The presets are starting points. Check the peak on your Mac at your target context length. On a smaller Mac, `--context 8192 --max-tokens 2048` also limits how large a conversation Pi can send. [Checkpoint measurements and sources](../research/astra_mlx_optimization.md)
+Omitting both `--preset` and `--base-model` selects `32gb`. The table gives tensor sizes from the pinned checkpoints. The Unsloth text server downloads 31.67 GiB of weights, including Engram. Its full pack also contains a separate vision shard. Actual peak memory depends on the sidecar, cache, scratch buffers and resident Engram pages. Check the peak on your Mac at your target context length. On a smaller Mac, `--context 8192 --max-tokens 2048` also limits how large a conversation Pi can send. [Checkpoint measurements and sources](../research/astra_mlx_optimization.md)
 
-The default `--engram mmap` gathers the requested rows from the SSD-backed table. macOS can retain hot pages. With `--engram ram`, the server copies the entire table into host memory at startup. Pass `--base-model` for a local indexed checkpoint, the mlx-community 4/6-bit multimodal packs, the oQ4e/oQ6e/oQ8e MTP packs or the Unsloth 4-bit pack. The existing `--model mlx-community/Qwen4-35B-A3B-oQ4e-mtp` command also works. Serving uses the text decoder. For offline use, add `--tokenizer-dir` with the official `tiktoken.model`, `encoding_qwen4.py` and `tokenizer_config.json`. [Pinned tokenizer](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README-tokenizer.md)
+The default `--engram mmap` gathers the requested rows from the SSD-backed table. macOS can retain hot pages. With `--engram ram`, the server copies the entire table into host memory at startup. Pass `--base-model` for a local indexed checkpoint, a pinned ID from the table, the mlx-community 4/6-bit multimodal packs or the oQ4e/oQ6e/oQ8e MTP packs. The existing `--model mlx-community/Qwen4-35B-A3B-oQ4e-mtp` command also works. Serving uses the text decoder. For offline use, add `--tokenizer-dir` with the official `tiktoken.model`, `encoding_qwen4.py` and `tokenizer_config.json`. [Pinned tokenizer](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/849378c8db0d4537b7c6731738147378729d8920/README-tokenizer.md)
 
 In another terminal, check the model name and request a streamed response.
 
@@ -134,7 +137,7 @@ Pi uses its `openai-completions` provider. Select `off`, `low`, `high` or `xhigh
 Run the following command with the same preset and sidecar you serve. It generates 32 greedy tokens for each of three trials using a fixed conversation, then checks the raw first-token logits byte for byte and compares all greedy tokens on the two follow-ups. Use `--benchmark-tokens` to change the output length.
 
 ```bash
-python -m mlx_qwen4_loop.serve_mlx --preset 32gb \
+python -m mlx_qwen4_loop.serve_mlx --preset unsloth-dynamic \
   --sidecar /path/to/qwen4-pi-t2 --benchmark
 ```
 

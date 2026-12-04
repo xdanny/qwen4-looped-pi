@@ -1,0 +1,15 @@
+.venv/
+.tools/
+refs/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+models/
+anchors/
+jobs/
+/tmp/
+*.safetensors
+*.bin
+*.pt
+data/

@@ -1,0 +1,15 @@
+{
+  "starting_balance_cu": 833.05,
+  "authorized_spend_cap_cu": 700.0,
+  "hard_balance_floor_cu": 133.05,
+  "phases": {
+    "phase0_hw_vllm_parity_probe": {"cap_cu": 20.0, "spent_cu": 0.0},
+    "phase1_baseline_calibration": {"cap_cu": 40.0, "spent_cu": 0.0},
+    "phase2_stage1_loop_sft_kl": {"cap_cu": 90.0, "spent_cu": 0.0},
+    "phase3_stage2_pi_rlvr_joint": {"cap_cu": 180.0, "spent_cu": 0.0},
+    "phase4_ablations_and_mlx": {"cap_cu": 60.0, "spent_cu": 0.0},
+    "phase5_final_deepswe_eval": {"cap_cu": 260.0, "spent_cu": 0.0},
+    "protected_reserve": {"cap_cu": 50.0, "spent_cu": 0.0}
+  },
+  "entries": []
+}

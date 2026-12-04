@@ -645,9 +645,15 @@ def main():
             if args.factory:
                 return load_factory(args.factory)()
             profile = json.loads((args.snapshot / "profile.json").read_text())
+            model_id = profile.get("quantized_checkpoint") or profile["base_model"]
+            revision = (
+                profile.get("quantized_checkpoint_revision")
+                if profile.get("quantized_checkpoint")
+                else profile["base_revision"]
+            ) or profile["base_revision"]
             return bind_replay(
                 load_wrapper(
-                    profile["base_model"], profile["base_revision"], profile["renderer_hash"], args.device
+                    model_id, revision, profile["renderer_hash"], args.device
                 )
             )
 

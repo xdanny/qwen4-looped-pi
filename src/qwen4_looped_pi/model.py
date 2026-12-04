@@ -407,17 +407,30 @@ class LoopedQwen4MoeWrapper(nn.Module):
         first = previous = None
         previous_taps = {}
         exits = [] if return_core_exits else None
+        ckpt_bridge = cache is None and torch.is_grad_enabled() and self.gradient_checkpointing
         for p in range(1, policy.num_passes + 1):
             if p > 1:
-                hidden = self.loop.entry(anchor, previous, p, policy.num_passes, policy.carry_suppressed)
+                if ckpt_bridge:
+                    hidden = checkpoint(
+                        self.loop.entry, anchor, previous, p, policy.num_passes, policy.carry_suppressed,
+                        use_reentrant=False,
+                    )
+                else:
+                    hidden = self.loop.entry(anchor, previous, p, policy.num_passes, policy.carry_suppressed)
             taps = {}
             for i in range(policy.core_start, policy.core_end):
                 if i in policy.tap_layers:
                     if p < policy.num_passes:
                         taps[i] = hidden
                     if p > 1:
-                        hidden = self.loop.mixers[str(i)](hidden, previous_taps[i], p, policy.num_passes,
-                                                        policy.carry_suppressed)
+                        mixer = self.loop.mixers[str(i)]
+                        if ckpt_bridge:
+                            hidden = checkpoint(
+                                mixer, hidden, previous_taps[i], p, policy.num_passes, policy.carry_suppressed,
+                                use_reentrant=False,
+                            )
+                        else:
+                            hidden = mixer(hidden, previous_taps[i], p, policy.num_passes, policy.carry_suppressed)
                 hidden = self._visit(hidden, i, p, policy, context, cache)
             if p == 1:
                 first = hidden

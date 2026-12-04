@@ -470,6 +470,13 @@ def warm_pi(bindings, paths, count, previous_steps):
         if not math.isfinite(loss.item()):
             raise FloatingPointError("Nonfinite Pi warmup loss")
         opt.step()
+        dt = time.monotonic() - start
+        print(
+            f"[S1 pi_warmup {step+1:2d}/{count}] T=2 S={states.shape[1]:5d} tok={n:5d} "
+            f"loss={float(loss.detach()):.4f} grad={float(norm):.3f} dt={dt:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
         history.append(
             {
                 "substage": "pi_warmup",

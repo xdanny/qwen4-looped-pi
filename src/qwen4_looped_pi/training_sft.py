@@ -7,6 +7,7 @@ import json
 import math
 import os
 import shutil
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -340,8 +341,19 @@ def train_stage1_loop(
         )
         if step + 1 in (warm, steps):
             record["carry"] = carry_diagnostic(bindings, dev_paths, depth)
+            print(
+                f"[S1 carry @ step {step+1}/{steps}] {record['carry']}",
+                file=sys.stderr,
+                flush=True,
+            )
             if step + 1 == warm and (not warm_gradient or record["carry"]["max_hidden_delta"] == 0):
                 raise RuntimeError("Bridge warmup produced no measurable dependence on previous-pass state")
+        print(
+            f"[S1 step {step+1:3d}/{steps}] kind={kind} T={depth} S={hidden.shape[1]:5d} tok={n:5d} "
+            f"loss={record['loss']:.4f} grad={record['gradient_norm']:.3f} dt={record['seconds']:.1f}s",
+            file=sys.stderr,
+            flush=True,
+        )
         history.append(record)
         if output and step + 1 in (warm, steps):
             names = set(map(id, bridge + lora))

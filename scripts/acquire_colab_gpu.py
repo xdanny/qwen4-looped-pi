@@ -80,14 +80,14 @@ def main() -> int:
         print(run(["colab", "sessions"], timeout=30).stdout, flush=True)
         return 0
 
-    reservation = ledger.begin_session(
+    reservation_id = ledger.begin_session(
         args.phase,
         upper_rate=args.upper_rate,
         next_batch_hours=args.next_batch_hours,
         shutdown_lag_hours=args.shutdown_lag_hours,
         policy=f"acquire:{args.session}",
     )
-    print(f"[{now()}] Ledger reserved phase={args.phase} id={reservation['id']}", flush=True)
+    print(f"[{now()}] Ledger reserved phase={args.phase} id={reservation_id}", flush=True)
 
     for rnd in range(1, args.max_rounds + 1):
         for label, flags in CANDIDATES:
@@ -112,7 +112,7 @@ def main() -> int:
             print(f"[{now()}]   {label} unavailable: {err_tail[0]}", flush=True)
         time.sleep(args.round_sleep)
 
-    ledger.end_session(reservation["id"], note="exhausted GPU probe without assignment")
+    ledger.end_session(reservation_id, note="exhausted GPU probe without assignment")
     print(f"[{now()}] Exhausted {args.max_rounds} rounds without GPU assignment.", flush=True)
     return 1
 

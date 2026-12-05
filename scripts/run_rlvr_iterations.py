@@ -283,6 +283,7 @@ cmd = (
     "PYTHONPATH=/content/qwen4_looped_pi/src:/content/qwen4_looped_pi "
     "python3 -u /content/qwen4_looped_pi/scripts/colab_stage2_rlvr_update.py "
     "--mode qwen4_fp8 "
+    "--protocol /content/qwen4_looped_pi/configs/eval_protocol.json "
     "--model-dir /content/models/Qwen4-35B-A3B-FP8 "
     "--batch {remote_batch} "
     "--snapshot {remote_snapshot} "
@@ -381,6 +382,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--run-subdir", default="rlvr")
     ap.add_argument("--scheduler-state", default="results/rlvr/scheduler_state.json")
     ap.add_argument("--attach-first-update", action="store_true")
+    ap.add_argument("--reuse-first-block", action="store_true")
     ap.add_argument("--depth", type=int, default=2, choices=(1, 2, 3))
     ap.add_argument("--behavioral-shaping", action="store_true")
     ap.add_argument(
@@ -437,9 +439,12 @@ def main(argv=None) -> None:
         block_dir = run_local / f"block_{it:04d}"
         archive = run_local / f"block_{it:04d}.tar.gz"
         attach_now = args.attach_first_update and (it == args.start_iter)
-        if attach_now:
+        reuse_now = args.reuse_first_block and (it == args.start_iter)
+        if attach_now or reuse_now:
             batch_meta = json.loads((block_dir / "batch.json").read_text())
             remote_batch = f"/content/{args.run_subdir}_block_{it:04d}.tar.gz"
+            if reuse_now:
+                stop_vllm(args.session)
         else:
             if live_conn is not None and live_conn[0] == remote_snap:
                 conn = live_conn[1]

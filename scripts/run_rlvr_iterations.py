@@ -91,6 +91,7 @@ env = os.environ.copy()
 env["QWEN4_LOOP_PROFILE"] = {remote_profile!r}
 env["SERVED_MODEL_NAME"] = {served_name!r}
 env["VLLM_EXTRA_ARGS"] = ""
+env["PYTHONPATH"] = "/content/qwen4_looped_pi/src:/content/qwen4_looped_pi"
 subprocess.run("rm -f /content/vllm_connection.json /content/serve_launch.log", shell=True)
 subprocess.Popen(
     ["python3", "-u", "/content/qwen4_looped_pi/scripts/colab_serve_vllm.py"],
@@ -133,8 +134,13 @@ def stop_vllm(session: str) -> None:
     colab_exec_retry(
         session,
         """
-import subprocess
-subprocess.run("pkill -9 -f '[v]llm serve' || true; pkill -9 -f '[v]llm.entrypoints' || true; pkill -9 -f 'VLLM::EngineCore' || true; pkill -9 -f '[c]loudflared' || true; sleep 4", shell=True)
+import subprocess, time
+subprocess.run("pkill -9 -f '[v]llm serve' || true; pkill -9 -f '[v]llm.entrypoints' || true; pkill -9 -f 'VLLM' || true; pkill -9 -f '[c]loudflared' || true", shell=True)
+time.sleep(3)
+pids = subprocess.check_output("nvidia-smi --query-compute-apps=pid --format=csv,noheader", shell=True, text=True).split()
+for pid in pids:
+    subprocess.run(f"kill -9 {pid} || true", shell=True)
+time.sleep(2)
 print(subprocess.check_output("nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader", shell=True, text=True).strip(), flush=True)
 """,
         timeout=45,
@@ -395,10 +401,14 @@ def main() -> None:
             head_chunk=args.head_chunk,
         )
 
-        # 4. Download updated checkpoint locally
+        # 4. Download updated checkpoint and raw Colab log locally
         local_tar = ckpt_local / f"lp-{it:04d}.tar.gz"
         colab_download_retry(args.session, f"/content/lp-{it:04d}.tar.gz", local_tar)
         subprocess.run(["tar", "-xzf", str(local_tar), "-C", str(ckpt_local)], check=True)
+        try:
+            colab_download_retry(args.session, f"/content/rlvr_{it:04d}.log", ROOT / "logs" / "colab" / f"{args.run_subdir}_rlvr_{it:04d}.log", retries=2)
+        except Exception:
+            pass
         local_snap = ckpt_local / f"lp-{it:04d}"
         remote_snap = remote_out
 

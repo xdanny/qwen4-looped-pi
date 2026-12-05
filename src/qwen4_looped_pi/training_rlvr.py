@@ -788,8 +788,12 @@ def _check_groups(groups, policy, arm):
 
 
 def _kl_penalty_k3(lp, ref_lp):
-    """Unbiased non-negative Schulman k3 KL estimator: exp(log_ref - log_pi) - (log_ref - log_pi) - 1."""
-    log_ratio = (ref_lp.to(device=lp.device, dtype=lp.dtype) - lp).clamp(-20.0, 20.0)
+    """Clipped non-negative Schulman k3 KL estimator: exp(log_ref - log_pi) - (log_ref - log_pi) - 1.
+
+    Clamping log_ratio to [-2.5, 2.5] (exp(2.5) ~= 12.18) preserves exact k3 behavior across normal
+    RL drift while preventing single rare-token log-prob shifts from triggering exp(20) gradient spikes.
+    """
+    log_ratio = (ref_lp.to(device=lp.device, dtype=lp.dtype) - lp).clamp(-2.5, 2.5)
     return (log_ratio.exp() - log_ratio - 1.0).mean()
 
 
@@ -844,6 +848,7 @@ def train_rlvr_update(
     lam_prog_rl=0.0,
     margin_prog_rl=0.002,
     clip_groups=None,
+    max_grad_norm=1.0,
     unlock_loop_step0=False,
 ):
     """One coalesced on-policy block update with single-pass parity gate, optional Depth-Contrastive
@@ -1202,12 +1207,13 @@ def train_rlvr_update(
                     if group and not any(p.grad is not None and torch.count_nonzero(p.grad) for p in group):
                         raise FloatingPointError(f"No policy gradient reached {name}")
 
+            max_gn = float(max_grad_norm)
             if clip_groups:
                 group_norms = {}
                 for gname, gparams in clip_groups.items():
                     active_p = [p for p in gparams if p.requires_grad and p.grad is not None]
                     group_norms[gname] = (
-                        float(torch.nn.utils.clip_grad_norm_(active_p, 1.0, error_if_nonfinite=True))
+                        float(torch.nn.utils.clip_grad_norm_(active_p, max_gn, error_if_nonfinite=True))
                         if active_p
                         else 0.0
                     )
@@ -1216,7 +1222,7 @@ def train_rlvr_update(
             else:
                 active_p = [p for p in params if p.requires_grad and p.grad is not None]
                 mb_norm = (
-                    float(torch.nn.utils.clip_grad_norm_(active_p, 1.0, error_if_nonfinite=True))
+                    float(torch.nn.utils.clip_grad_norm_(active_p, max_gn, error_if_nonfinite=True))
                     if active_p
                     else 0.0
                 )

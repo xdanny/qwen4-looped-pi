@@ -167,6 +167,7 @@ def build_update_flags(
     unlock_loop_step0: bool = False,
     ref_snapshot: str = "",
     head_chunk: int = 256,
+    max_grad_norm: float = 1.0,
 ) -> str:
     if int(mini_batches) < 1:
         raise ValueError("mini_batches must be >= 1")
@@ -185,6 +186,7 @@ def build_update_flags(
         f"--lam-prog-rl {lam_prog_rl:.6g} "
         f"--margin-prog-rl {margin_prog_rl:.6g} "
         + (f"--mini-batches {int(mini_batches)} " if int(mini_batches) > 1 else "")
+        + (f"--max-grad-norm {max_grad_norm:.6g} " if float(max_grad_norm) != 1.0 else "")
         + ("--unlock-loop-step0 " if unlock_loop_step0 else "")
         + (f"--ref-snapshot {ref_snapshot} " if ref_snapshot else "")
     )
@@ -259,6 +261,7 @@ def run_colab_update(
     unlock_loop_step0: bool = False,
     ref_snapshot: str = "",
     head_chunk: int = 256,
+    max_grad_norm: float = 1.0,
 ) -> dict:
     log_path = f"/content/rlvr_{iter_idx:04d}.log"
     extra_update_flags = build_update_flags(
@@ -273,6 +276,7 @@ def run_colab_update(
         unlock_loop_step0=unlock_loop_step0,
         ref_snapshot=ref_snapshot,
         head_chunk=head_chunk,
+        max_grad_norm=max_grad_norm,
     )
     if not attach:
         launch = f"""
@@ -407,6 +411,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         help="Optional remote reference snapshot path for --kl-beta > 0 (e.g. re-anchored lp-0004)",
     )
     ap.add_argument("--head-chunk", type=int, default=256)
+    ap.add_argument("--max-grad-norm", type=float, default=1.0)
     args = ap.parse_args(argv)
     if args.max_zero_solve_contrast_groups < 0:
         ap.error("--max-zero-solve-contrast-groups must be >= 0")
@@ -503,6 +508,7 @@ def main(argv=None) -> None:
             unlock_loop_step0=args.unlock_loop_step0,
             ref_snapshot=args.ref_snapshot,
             head_chunk=args.head_chunk,
+            max_grad_norm=args.max_grad_norm,
         )
 
         # 4. Download updated checkpoint and raw Colab log locally

@@ -355,7 +355,7 @@ def update(args, path, output):
 
     head_chunk = int(args.head_chunk) if args.head_chunk is not None else (256 if resolved_cfg.is_v2 else 128)
     ref_logprobs = None
-    if args.kl_beta > 0.0:
+    if args.kl_beta > 0.0 and args.ref_snapshot is not None:
         ref_logprobs = rlvr.compute_reference_logprobs(
             wrapper, bindings, groups, ref_snapshot=args.ref_snapshot, head_chunk=head_chunk
         )
@@ -383,6 +383,7 @@ def update(args, path, output):
         lam_prog_rl=args.lam_prog_rl,
         margin_prog_rl=args.margin_prog_rl,
         clip_groups=clip_groups,
+        max_grad_norm=args.max_grad_norm,
         unlock_loop_step0=args.unlock_loop_step0,
     )
     if not stats["updated"]:
@@ -471,6 +472,7 @@ def main(argv=None):
     p.add_argument("--loop-lr", type=float, default=3e-6, help="Learning rate for Loop adapter parameters")
     p.add_argument("--g-state-mult", type=float, default=3.0, help="v4.2 g_state_base LR multiplier over --loop-lr")
     p.add_argument("--kl-beta", type=float, default=0.0, help="Optional KL regularization coefficient")
+    p.add_argument("--max-grad-norm", type=float, default=1.0, help="Per-group gradient norm clip threshold")
     p.add_argument(
         "--lam-prog-rl",
         type=float,

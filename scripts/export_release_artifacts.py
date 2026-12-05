@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from mlx_qwen4_loop import sidecar_metadata
 from mlx_qwen4_loop.export_mlx import export_bundle
+from mlx_qwen4_loop.export_sushi import export_sushi_bundle, validate_sushi_bundle
 from qwen4_looped_pi.colab_ledger import atomic_json
 from qwen4_looped_pi.config import (
     BASE_MODEL,
@@ -51,11 +52,14 @@ def load_joint(snapshot):
     stats = snapshot / "stats.json"
     if not profile.pi_enabled or (stats.exists() and json.loads(stats.read_text())["arm"] != "LP"):
         raise ValueError("Select a joint LP snapshot with Pi enabled")
+    vllm_policy = None
     if (profile.base_model, profile.base_revision) == (TOY_MODEL, TOY_REVISION):
         text, loop = toy_configs()
+        if profile.schema_version == "qwen4_loop_pi_v2":
+            loop = profile.resolved_config()
     elif (profile.base_model, profile.base_revision) == (BASE_MODEL, BASE_REVISION):
-        read_profile(snapshot / "profile.json")
-        loop = LoopedQwen4Config()
+        _, vllm_policy = read_profile(snapshot / "profile.json")
+        loop = profile.resolved_config()
         text = Qwen4MoeTextConfig(
             num_experts=256,
             layer_types=[
@@ -78,14 +82,14 @@ def load_joint(snapshot):
     load_snapshot(wrapper, snapshot)
     raw = wrapper._adapter_tensors()
     if profile.base_model == BASE_MODEL:
-        validate_checkpoint(raw, Policy(2, True))
+        validate_checkpoint(raw, vllm_policy or Policy(2, True))
     if any(not t.isfinite().all() for t in raw.values()):
         raise ValueError("The snapshot contains nonfinite adapter weights")
     counts = count_adapter_parameters(loop, text)
     for family in ("pi", "loop"):
         if sum(v.numel() for k, v in raw.items() if k.startswith(family + ".")) != counts[family]:
             raise ValueError(f"{family} parameter count differs from the declared model")
-    return wrapper, raw, profile, counts
+    return wrapper, raw, profile, counts, vllm_policy
 
 
 def serving_profile(source, weight_hash, depth, omega):
@@ -117,25 +121,32 @@ def inventory_file(path):
 
 def export(snapshot, destination):
     with publish_directory(destination) as stage:
-        wrapper, raw, source, counts = load_joint(snapshot)
+        wrapper, raw, source, counts, vllm_policy = load_joint(snapshot)
+        is_v2 = source.schema_version == "qwen4_loop_pi_v2"
         weights = stage / "ckpt_final.safetensors"
         save_file(raw, weights)
         weight_hash = digest(weights)
         # The vLLM plugin resolves the unified checkpoint by this sibling name.
         alias_weights(weights, stage / "adapter.safetensors")
         wrapper.export_pi_peft(stage / "pi_only_peft")
-        for name, depth, omega in (("t2", 2, 0.0), ("t3", 3, 0.0), ("t2_cd015", 2, 0.15)):
+        profile_specs = (("t2", 2, 0.0), ("t3", 3, 0.0), ("t2_cd015", 2, 0.15))
+        if is_v2:
+            profile_specs = (*profile_specs, ("t3_cd015", 3, 0.15))
+        for name, depth, omega in profile_specs:
             path = stage / f"profile_{name}.json"
             serving_profile(source, weight_hash, depth, omega).to_json(path)
         for name, depth in (("default_t2", 2), ("default_t3", 3), ("pi_only_t1", 1)):
             folder = stage / "mlx" / name
+            base_pol = vllm_policy if vllm_policy is not None else Policy(depth, True)
+            export_pol = replace(base_pol, num_passes=depth, pi_enabled=True, loop_cd_omega=0.0)
             export_bundle(
                 raw,
-                Policy(depth, True),
+                export_pol,
                 folder,
                 {"adapter": weight_hash},
                 pi_only=depth == 1,
                 profile_hash=digest(stage / f"profile_t{depth}.json") if depth > 1 else None,
+                strip_zero_loras=is_v2 and depth > 1,
             )
             meta = sidecar_metadata(folder)
             if depth == 1 and (
@@ -143,6 +154,19 @@ def export(snapshot, destination):
                 or meta["mlx_lora_config_sha256"] != digest(folder / "adapter_config.json")
             ):
                 raise ValueError("Pi-only MLX export digest mismatch")
+        if is_v2 and vllm_policy is not None and vllm_policy.bridge_recipe == "titus":
+            if vllm_policy.pi_pass_mode == "final_pass_only":
+                for name, depth in (("default_t2", 2), ("default_t3", 3)):
+                    sfolder = stage / "sushi" / name
+                    spol = replace(vllm_policy, num_passes=depth, pi_enabled=True, loop_cd_omega=0.0)
+                    export_sushi_bundle(
+                        raw,
+                        spol,
+                        sfolder,
+                        source_ckpt="ckpt_final.safetensors",
+                        strip_zero_loras=True,
+                    )
+                    validate_sushi_bundle(sfolder)
         files = {
             p.relative_to(stage).as_posix(): inventory_file(p)
             for p in sorted(stage.rglob("*"))

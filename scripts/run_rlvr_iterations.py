@@ -134,7 +134,7 @@ def stop_vllm(session: str) -> None:
         session,
         """
 import subprocess
-subprocess.run("pkill -f '[v]llm serve' || true; pkill -f '[v]llm.entrypoints' || true; pkill -f '[c]loudflared' || true; sleep 3", shell=True)
+subprocess.run("pkill -9 -f '[v]llm serve' || true; pkill -9 -f '[v]llm.entrypoints' || true; pkill -9 -f 'VLLM::EngineCore' || true; pkill -9 -f '[c]loudflared' || true; sleep 4", shell=True)
 print(subprocess.check_output("nvidia-smi --query-gpu=memory.used,memory.free --format=csv,noheader", shell=True, text=True).strip(), flush=True)
 """,
         timeout=45,
@@ -160,14 +160,36 @@ def run_colab_update(
     arm: str = "LP",
     opt_state: str = "/content/runs/rlvr/opt_lp.pt",
     attach: bool = False,
+    depth: int = 2,
+    behavioral_shaping: bool = False,
+    g_state_mult: float = 3.0,
+    kl_beta: float = 0.0,
+    lam_prog_rl: float = 0.0,
+    margin_prog_rl: float = 0.002,
+    unlock_loop_step0: bool = False,
+    ref_snapshot: str = "",
+    head_chunk: int = 256,
 ) -> dict:
     log_path = f"/content/rlvr_{iter_idx:04d}.log"
+    shaping_flag = "--behavioral-shaping" if behavioral_shaping else "--efficiency-shaping"
+    extra_update_flags = (
+        f"{shaping_flag} "
+        f"--default-depth {depth} "
+        f"--head-chunk {head_chunk} "
+        f"--g-state-mult {g_state_mult:.6g} "
+        f"--kl-beta {kl_beta:.6g} "
+        f"--lam-prog-rl {lam_prog_rl:.6g} "
+        f"--margin-prog-rl {margin_prog_rl:.6g} "
+        + ("--unlock-loop-step0 " if unlock_loop_step0 else "")
+        + (f"--ref-snapshot {ref_snapshot} " if ref_snapshot else "")
+    )
     if not attach:
         launch = f"""
 import subprocess, time
 subprocess.run("pkill -f '[c]olab_stage2_rlvr_update.py' || true; sleep 2; rm -rf {remote_out} && mkdir -p $(dirname {remote_out})", shell=True)
 cmd = (
     "nohup env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
+    "PYTHONPATH=/content/qwen4_looped_pi/src:/content/qwen4_looped_pi "
     "python3 -u /content/qwen4_looped_pi/scripts/colab_stage2_rlvr_update.py "
     "--mode qwen4_fp8 "
     "--model-dir /content/models/Qwen4-35B-A3B-FP8 "
@@ -176,7 +198,7 @@ cmd = (
     "--out-dir {remote_out} "
     "--arm {arm} "
     "--objective gspo "
-    "--efficiency-shaping "
+    "{extra_update_flags}"
     "--gspo-clip-low 0.85 --gspo-clip-high 1.15 "
     "--pi-lr {pi_lr:.6g} --loop-lr {loop_lr:.6g} "
     "--optimizer-state {opt_state} "
@@ -262,6 +284,15 @@ def main() -> None:
     ap.add_argument("--run-subdir", default="rlvr")
     ap.add_argument("--scheduler-state", default="results/rlvr/scheduler_state.json")
     ap.add_argument("--attach-first-update", action="store_true")
+    ap.add_argument("--depth", type=int, default=2, choices=(1, 2, 3))
+    ap.add_argument("--behavioral-shaping", action="store_true")
+    ap.add_argument("--g-state-mult", type=float, default=3.0)
+    ap.add_argument("--kl-beta", type=float, default=0.0)
+    ap.add_argument("--lam-prog-rl", type=float, default=0.0)
+    ap.add_argument("--margin-prog-rl", type=float, default=0.002)
+    ap.add_argument("--unlock-loop-step0", action="store_true")
+    ap.add_argument("--ref-snapshot", default="")
+    ap.add_argument("--head-chunk", type=int, default=256)
     args = ap.parse_args()
 
     remote_snap = args.init_remote_snapshot
@@ -294,7 +325,7 @@ def main() -> None:
                 served_name = conn["model"]
                 print(f"[loop] Reusing already-warm vLLM server ({served_name})", flush=True)
             else:
-                served_name = f"qwen4-{args.run_subdir}-{it-1:04d}-t2"
+                served_name = f"qwen4-{args.run_subdir}-{it-1:04d}-t{args.depth}"
                 conn = start_vllm_loop(args.session, f"{remote_snap}/profile.json", served_name)
             live_conn = None
             upstream = conn["tunnel_url"] + "/v1"
@@ -308,7 +339,7 @@ def main() -> None:
                 "--api-key", api_key,
                 "--snapshot", str(local_snap),
                 "--arm", "LP",
-                "--depth", "2",
+                "--depth", str(args.depth),
                 "--effort", "off",
                 "--k", str(args.k),
                 "--target-mixed-groups", str(args.target_mixed_groups),
@@ -353,6 +384,15 @@ def main() -> None:
         stats = run_colab_update(
             args.session, it, remote_batch, remote_snap, remote_out, pi_lr, loop_lr,
             opt_state=opt_state, attach=attach_now,
+            depth=args.depth,
+            behavioral_shaping=args.behavioral_shaping,
+            g_state_mult=args.g_state_mult,
+            kl_beta=args.kl_beta,
+            lam_prog_rl=args.lam_prog_rl,
+            margin_prog_rl=args.margin_prog_rl,
+            unlock_loop_step0=args.unlock_loop_step0,
+            ref_snapshot=args.ref_snapshot,
+            head_chunk=args.head_chunk,
         )
 
         # 4. Download updated checkpoint locally
@@ -365,7 +405,7 @@ def main() -> None:
         # 5. Optional periodic external_dev_8 checkpoint evaluation
         eval_summary = None
         if args.eval_every > 0 and (it % args.eval_every == 0 or it == args.end_iter):
-            eval_served = f"qwen4-{args.run_subdir}-{it:04d}-t2"
+            eval_served = f"qwen4-{args.run_subdir}-{it:04d}-t{args.depth}"
             econn = start_vllm_loop(args.session, f"{remote_snap}/profile.json", eval_served)
             live_conn = (remote_snap, econn)
             eval_out = run_local / f"eval_ext8_lp_{it:04d}"
@@ -373,7 +413,7 @@ def main() -> None:
                 PY,
                 str(ROOT / "scripts/run_split_eval.py"),
                 "--split", "external_dev_8",
-                "--arm", f"LP_u{it:02d}_t2",
+                "--arm", f"LP_u{it:02d}_t{args.depth}",
                 "--upstream", econn["tunnel_url"] + "/v1",
                 "--model", eval_served,
                 "--api-key", econn["api_key"],

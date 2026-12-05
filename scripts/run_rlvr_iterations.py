@@ -311,7 +311,7 @@ print("UPDATE_PID:" + (ps or "NONE"), flush=True)
         print(f"[loop] Attaching to already-running Colab RLVR Update {iter_idx} ({log_path})...", flush=True)
 
     t0 = time.monotonic()
-    while time.monotonic() - t0 < 5400:
+    while time.monotonic() - t0 < 10800:
         time.sleep(90)
         chk = colab_exec_retry(
             session,
@@ -346,7 +346,7 @@ subprocess.run("tar -czf /content/lp-{iter_idx:04d}.tar.gz -C $(dirname {remote_
         if "ps=1 done=False" in chk:
             err = colab_exec_retry(session, f"print(open({log_path!r}).read()[-2500:], flush=True)", timeout=45)
             raise RuntimeError(f"Update {iter_idx} failed without publishing:\n{err}")
-    raise TimeoutError(f"Update {iter_idx} timed out after 90 min")
+    raise TimeoutError(f"Update {iter_idx} timed out after 180 min")
 
 
 def parse_args(argv=None) -> argparse.Namespace:

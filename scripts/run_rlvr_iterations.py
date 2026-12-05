@@ -159,9 +159,11 @@ def run_colab_update(
     *,
     arm: str = "LP",
     opt_state: str = "/content/runs/rlvr/opt_lp.pt",
+    attach: bool = False,
 ) -> dict:
     log_path = f"/content/rlvr_{iter_idx:04d}.log"
-    launch = f"""
+    if not attach:
+        launch = f"""
 import subprocess, time
 subprocess.run("pkill -f '[c]olab_stage2_rlvr_update.py' || true; sleep 2; rm -rf {remote_out} && mkdir -p /content/runs/rlvr", shell=True)
 cmd = (
@@ -183,14 +185,16 @@ cmd = (
 )
 subprocess.run(cmd, shell=True, check=True)
 time.sleep(4)
-ps = subprocess.run("pgrep -af colab_stage2_rlvr_update.py || echo EXITED", shell=True, capture_output=True, text=True).stdout.strip()
-print("UPDATE_PID:" + ps, flush=True)
+ps = subprocess.run("pgrep -f '[c]olab_stage2_rlvr_update.py'", shell=True, capture_output=True, text=True).stdout.strip()
+print("UPDATE_PID:" + (ps or "NONE"), flush=True)
 """
-    print(f"[loop] Launching Colab RLVR Update {iter_idx} (pi_lr={pi_lr:.2e}, loop_lr={loop_lr:.2e})...", flush=True)
-    out = colab_exec_retry(session, launch, timeout=45)
-    print(out.strip(), flush=True)
-    if "EXITED" in out:
-        raise RuntimeError(f"Update {iter_idx} exited immediately")
+        print(f"[loop] Launching Colab RLVR Update {iter_idx} (pi_lr={pi_lr:.2e}, loop_lr={loop_lr:.2e})...", flush=True)
+        out = colab_exec_retry(session, launch, timeout=45)
+        print(out.strip(), flush=True)
+        if "UPDATE_PID:NONE" in out:
+            raise RuntimeError(f"Update {iter_idx} exited immediately")
+    else:
+        print(f"[loop] Attaching to already-running Colab RLVR Update {iter_idx} ({log_path})...", flush=True)
 
     t0 = time.monotonic()
     while time.monotonic() - t0 < 5400:
@@ -254,6 +258,7 @@ def main() -> None:
     ap.add_argument("--loop-lr-end", type=float, default=8.0e-7)
     ap.add_argument("--eval-every", type=int, default=3)
     ap.add_argument("--min-balance-cu", type=float, default=360.0)
+    ap.add_argument("--attach-first-update", action="store_true")
     args = ap.parse_args()
 
     remote_snap = args.init_remote_snapshot
@@ -269,65 +274,68 @@ def main() -> None:
             print(f"[loop] STOP: balance {u.balance:.2f} < min_balance_cu {args.min_balance_cu:.2f}", flush=True)
             break
 
-        # 1. Start vLLM serving current snapshot (reuse if already live from eval)
-        if live_conn is not None and live_conn[0] == remote_snap:
-            conn = live_conn[1]
-            served_name = conn["model"]
-            print(f"[loop] Reusing already-warm vLLM server ({served_name})", flush=True)
-        else:
-            served_name = f"qwen4-lp-{it-1:04d}-t2"
-            conn = start_vllm_loop(args.session, f"{remote_snap}/profile.json", served_name)
-        live_conn = None
-        upstream = conn["tunnel_url"] + "/v1"
-        api_key = conn["api_key"]
-
-        # 2. Collect fresh on-policy rollout block
+        # 1-2. Start vLLM + collect block (skip if attaching to already-running update)
         block_dir = ROOT / f"results/rlvr/block_{it:04d}"
         archive = ROOT / f"results/rlvr/block_{it:04d}.tar.gz"
-        collect_cmd = [
-            PY,
-            str(ROOT / "scripts/run_rlvr_block.py"),
-            "--upstream", upstream,
-            "--model", served_name,
-            "--api-key", api_key,
-            "--snapshot", str(local_snap),
-            "--arm", "LP",
-            "--depth", "2",
-            "--effort", "off",
-            "--k", str(args.k),
-            "--target-mixed-groups", str(args.target_mixed_groups),
-            "--max-all-solved-groups", str(args.max_all_solved_groups),
-            "--max-groups", str(args.max_groups),
-            "--max-ops", str(args.max_ops),
-            "--max-episode-tokens", str(args.max_episode_tokens),
-            "--max-context-tokens", str(args.max_context_tokens),
-            "--temperature", "0.8",
-            "--top-p", "1.0",
-            "--top-k", "-1",
-            "--workers", str(args.workers),
-            "--qualified-ids", args.qualified_ids,
-            "--receipts-dir", "results/qualified_train_receipts.json",
-            "--scheduler-state", "results/rlvr/scheduler_state.json",
-            "--seed", str(1000 + it * 17),
-            "--out-dir", str(block_dir),
-            "--archive", str(archive),
-        ]
-        print("[loop] Running rollout collection:", " ".join(collect_cmd), flush=True)
-        rc = subprocess.run(collect_cmd).returncode
-        if rc != 0 or not archive.is_file():
-            raise RuntimeError(f"Rollout collection failed for block {it} (rc={rc})")
-        batch_meta = json.loads((block_dir / "batch.json").read_text())
-        print(f"[loop] Block {it} stats:", json.dumps(batch_meta.get("stats")), flush=True)
+        attach_now = args.attach_first_update and (it == args.start_iter)
+        if attach_now:
+            batch_meta = json.loads((block_dir / "batch.json").read_text())
+            remote_batch = f"/content/block_{it:04d}.tar.gz"
+        else:
+            if live_conn is not None and live_conn[0] == remote_snap:
+                conn = live_conn[1]
+                served_name = conn["model"]
+                print(f"[loop] Reusing already-warm vLLM server ({served_name})", flush=True)
+            else:
+                served_name = f"qwen4-lp-{it-1:04d}-t2"
+                conn = start_vllm_loop(args.session, f"{remote_snap}/profile.json", served_name)
+            live_conn = None
+            upstream = conn["tunnel_url"] + "/v1"
+            api_key = conn["api_key"]
 
-        # 3. Upload block, stop vLLM, run detached Colab GSPO update
-        remote_batch = f"/content/block_{it:04d}.tar.gz"
-        colab_upload_retry(args.session, archive, remote_batch)
-        stop_vllm(args.session)
+            collect_cmd = [
+                PY,
+                str(ROOT / "scripts/run_rlvr_block.py"),
+                "--upstream", upstream,
+                "--model", served_name,
+                "--api-key", api_key,
+                "--snapshot", str(local_snap),
+                "--arm", "LP",
+                "--depth", "2",
+                "--effort", "off",
+                "--k", str(args.k),
+                "--target-mixed-groups", str(args.target_mixed_groups),
+                "--max-all-solved-groups", str(args.max_all_solved_groups),
+                "--max-groups", str(args.max_groups),
+                "--max-ops", str(args.max_ops),
+                "--max-episode-tokens", str(args.max_episode_tokens),
+                "--max-context-tokens", str(args.max_context_tokens),
+                "--temperature", "0.8",
+                "--top-p", "1.0",
+                "--top-k", "-1",
+                "--workers", str(args.workers),
+                "--qualified-ids", args.qualified_ids,
+                "--receipts-dir", "results/qualified_train_receipts.json",
+                "--scheduler-state", "results/rlvr/scheduler_state.json",
+                "--seed", str(1000 + it * 17),
+                "--out-dir", str(block_dir),
+                "--archive", str(archive),
+            ]
+            print("[loop] Running rollout collection:", " ".join(collect_cmd), flush=True)
+            rc = subprocess.run(collect_cmd).returncode
+            if rc != 0 or not archive.is_file():
+                raise RuntimeError(f"Rollout collection failed for block {it} (rc={rc})")
+            batch_meta = json.loads((block_dir / "batch.json").read_text())
+            print(f"[loop] Block {it} stats:", json.dumps(batch_meta.get("stats")), flush=True)
+
+            remote_batch = f"/content/block_{it:04d}.tar.gz"
+            colab_upload_retry(args.session, archive, remote_batch)
+            stop_vllm(args.session)
         pi_lr = cosine_lr(it, args.total_iters, args.pi_lr_start, args.pi_lr_end)
         loop_lr = cosine_lr(it, args.total_iters, args.loop_lr_start, args.loop_lr_end)
         remote_out = f"/content/runs/rlvr/lp-{it:04d}"
         stats = run_colab_update(
-            args.session, it, remote_batch, remote_snap, remote_out, pi_lr, loop_lr
+            args.session, it, remote_batch, remote_snap, remote_out, pi_lr, loop_lr, attach=attach_now
         )
 
         # 4. Download updated checkpoint locally

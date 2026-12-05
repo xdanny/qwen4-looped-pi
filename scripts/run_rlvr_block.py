@@ -36,7 +36,7 @@ from qwen4_looped_pi.data_pipeline import (
     materialize_external,
 )
 from qwen4_looped_pi.pi_pier_agent import EpisodeBudget, PiDeepSWEHarness, TaskSpec
-from qwen4_looped_pi.training_rlvr import snapshot_id
+from qwen4_looped_pi.training_rlvr import shaped_reward, snapshot_id
 
 ARCHIVE_FILENAMES = frozenset(
     {
@@ -318,6 +318,26 @@ def _deterministic_seed(base_seed: int, block_index: int, task_idx: int, replica
     return int.from_bytes(digest[:4], "big") % (2**31)
 
 
+def _load_episode_for_shaping(result: dict, result_path: Path) -> dict:
+    """Hydrate turn samples from sibling trajectory.jsonl when not already embedded in result."""
+    if "samples" in result:
+        return result
+    traj_name = result.get("trajectory")
+    if not traj_name:
+        return result
+    traj_path = result_path.parent / traj_name
+    if not traj_path.is_file():
+        return result
+    turns = []
+    for line in traj_path.read_text().splitlines():
+        if not line.strip():
+            continue
+        rec = json.loads(line)
+        if rec.get("event") == "turn":
+            turns.append(rec)
+    return {**result, "samples": turns}
+
+
 def collect_rlvr_block(
     *,
     tasks: list[dict],
@@ -333,6 +353,10 @@ def collect_rlvr_block(
     k: int = 4,
     target_mixed_groups: int = 4,
     max_all_solved_groups: int = 2,
+    max_zero_solve_contrast_groups: int = 0,
+    zero_solve_contrast_min_spread: float = 0.08,
+    zero_solve_contrast_weight: float = 0.25,
+    v42b_shaping: bool | None = None,
     max_groups: int = 12,
     workers: int = 4,
     seed: int = 1,
@@ -344,7 +368,14 @@ def collect_rlvr_block(
     """Collect one on-policy RLVR block with online difficulty scheduling and archive packaging."""
     if not tasks:
         raise ValueError("No qualified training tasks available for RLVR block collection")
-    if k < 2 or target_mixed_groups < 1 or max_groups < 1 or workers < 1:
+    if (
+        k < 2
+        or target_mixed_groups < 1
+        or max_groups < 1
+        or workers < 1
+        or max_zero_solve_contrast_groups < 0
+        or zero_solve_contrast_weight <= 0.0
+    ):
         raise ValueError("Invalid RLVR collection counts")
     if arm == "P" and depth not in (1, 2):
         raise ValueError("Arm P allows depth 1 or 2")
@@ -361,9 +392,11 @@ def collect_rlvr_block(
     mixed_groups: list[list[str]] = []
     all_solved_groups: list[list[str]] = []
     all_failed_groups: list[list[str]] = []
+    zero_solve_contrast_candidates: list[tuple[float, int, str, list[str], int]] = []
     discarded_infra: list[list[str]] = []
     admitted_task_ids: set[str] = set()
     group_records: list[dict] = []
+    use_v42b_for_contrast = True if v42b_shaping is None else bool(v42b_shaping)
     t0 = time.monotonic()
 
     tasks_attempted = 0
@@ -431,31 +464,61 @@ def collect_rlvr_block(
 
         rewards = [int(r["reward"]) for r, _ in rep_outcomes]
         outcome = scheduler.record_group(tid, rewards, block_index=block_idx)
-        group_records.append(
-            dict(
-                task_id=tid,
-                language=row.get("language"),
-                outcome=outcome,
-                rewards=rewards,
-                mean_ops=round(sum(r.get("primitive_ops", 0) for r, _ in rep_outcomes) / k, 2),
-                mean_out_tokens=round(sum(r.get("output_tokens", 0) for r, _ in rep_outcomes) / k, 1),
-            )
+        rec = dict(
+            task_id=tid,
+            language=row.get("language"),
+            outcome=outcome,
+            rewards=rewards,
+            mean_ops=round(sum(r.get("primitive_ops", 0) for r, _ in rep_outcomes) / k, 2),
+            mean_out_tokens=round(sum(r.get("output_tokens", 0) for r, _ in rep_outcomes) / k, 1),
         )
+        rec_idx = len(group_records)
+        group_records.append(rec)
         if outcome == "mixed":
             mixed_groups.append(rel_paths)
             admitted_task_ids.add(tid)
+            rec["group_weight"] = 1.0
         elif outcome == "all_solved":
             if len(all_solved_groups) < max_all_solved_groups:
                 all_solved_groups.append(rel_paths)
                 admitted_task_ids.add(tid)
+                rec["group_weight"] = 1.0
         else:
             all_failed_groups.append(rel_paths)
+            if max_zero_solve_contrast_groups > 0:
+                shaped_vals = [
+                    shaped_reward(
+                        _load_episode_for_shaping(r, path),
+                        False,
+                        behavioral_shaping=not use_v42b_for_contrast,
+                        v42b_shaping=use_v42b_for_contrast,
+                    )
+                    for r, path in rep_outcomes
+                ]
+                spread = max(shaped_vals) - min(shaped_vals)
+                rec["shaping_spread"] = round(spread, 6)
+                if spread >= float(zero_solve_contrast_min_spread) - 1e-12:
+                    zero_solve_contrast_candidates.append((spread, attempt_idx, tid, rel_paths, rec_idx))
 
-    selected_groups = mixed_groups + all_solved_groups
+    zero_solve_contrast_groups: list[list[str]] = []
+    if max_zero_solve_contrast_groups > 0 and zero_solve_contrast_candidates:
+        zero_solve_contrast_candidates.sort(key=lambda item: (-item[0], item[1]))
+        for _, _, tid, rel_paths, rec_idx in zero_solve_contrast_candidates[:max_zero_solve_contrast_groups]:
+            zero_solve_contrast_groups.append(rel_paths)
+            admitted_task_ids.add(tid)
+            group_records[rec_idx]["admitted_contrast"] = True
+            group_records[rec_idx]["group_weight"] = float(zero_solve_contrast_weight)
+
+    selected_groups = mixed_groups + all_solved_groups + zero_solve_contrast_groups
+    selected_group_weights = (
+        [1.0] * (len(mixed_groups) + len(all_solved_groups))
+        + [float(zero_solve_contrast_weight)] * len(zero_solve_contrast_groups)
+    )
     if not selected_groups:
         if all_failed_groups:
             # Keep one completed all-failed group so Stage 2 still runs parity calibration cleanly.
             selected_groups = [all_failed_groups[0]]
+            selected_group_weights = [1.0]
             first_tid = json.loads((out_dir / all_failed_groups[0][0]).read_text())["task_id"]
             admitted_task_ids.add(first_tid)
         else:
@@ -481,6 +544,7 @@ def collect_rlvr_block(
         "start_cursor": prev_cursor,
         "next_cursor": next_cursor,
         "groups": selected_groups,
+        "group_weights": selected_group_weights,
         "discarded_infrastructure_groups": discarded_infra,
         "renderer_hash": renderer_hash,
         "sampling": sampling or {},
@@ -490,6 +554,7 @@ def collect_rlvr_block(
             "mixed_groups": len(mixed_groups),
             "all_solved_groups": len(all_solved_groups),
             "all_failed_groups": len(all_failed_groups),
+            "zero_solve_contrast_groups": len(zero_solve_contrast_groups),
             "selected_groups": len(selected_groups),
             "zero_std_rate": round(zero_std_groups / max(1, completed_groups), 4),
             "wall_seconds": round(time.monotonic() - t0, 2),
@@ -519,6 +584,17 @@ def main(argv=None) -> None:
         type=int,
         default=2,
         help="Additional all-solved groups included for floor-clamped efficiency shaping",
+    )
+    p.add_argument(
+        "--max-zero-solve-contrast-groups",
+        type=int,
+        default=0,
+        help="Opt-in: admit up to N high-contrast 0/k groups (shaping spread >= 0.08, weight 0.25)",
+    )
+    p.add_argument(
+        "--v42b-shaping",
+        action="store_true",
+        help="Use v4.2b shaping (prefix-dup bash + edit-then-verify) when scoring 0/k contrast groups",
     )
     p.add_argument("--max-groups", type=int, default=12, help="Max distinct tasks attempted in this block")
     p.add_argument("--max-ops", type=int, default=40, help="Primitive-operation cap per rollout")
@@ -613,6 +689,8 @@ def main(argv=None) -> None:
         k=args.k,
         target_mixed_groups=args.target_mixed_groups,
         max_all_solved_groups=args.max_all_solved_groups,
+        max_zero_solve_contrast_groups=args.max_zero_solve_contrast_groups,
+        v42b_shaping=True if args.v42b_shaping else None,
         max_groups=args.max_groups,
         workers=args.workers,
         seed=args.seed,

@@ -154,6 +154,88 @@ def cosine_lr(step: int, total: int, start_lr: float, end_lr: float) -> float:
     return end_lr + 0.5 * (start_lr - end_lr) * (1.0 + math.cos(math.pi * frac))
 
 
+def build_update_flags(
+    *,
+    depth: int = 2,
+    behavioral_shaping: bool = False,
+    v42b_shaping: bool = False,
+    mini_batches: int = 1,
+    g_state_mult: float = 3.0,
+    kl_beta: float = 0.0,
+    lam_prog_rl: float = 0.0,
+    margin_prog_rl: float = 0.002,
+    unlock_loop_step0: bool = False,
+    ref_snapshot: str = "",
+    head_chunk: int = 256,
+) -> str:
+    if int(mini_batches) < 1:
+        raise ValueError("mini_batches must be >= 1")
+    if v42b_shaping:
+        shaping_flag = "--v42b-shaping"
+    elif behavioral_shaping:
+        shaping_flag = "--behavioral-shaping"
+    else:
+        shaping_flag = "--efficiency-shaping"
+    return (
+        f"{shaping_flag} "
+        f"--default-depth {depth} "
+        f"--head-chunk {head_chunk} "
+        f"--g-state-mult {g_state_mult:.6g} "
+        f"--kl-beta {kl_beta:.6g} "
+        f"--lam-prog-rl {lam_prog_rl:.6g} "
+        f"--margin-prog-rl {margin_prog_rl:.6g} "
+        + (f"--mini-batches {int(mini_batches)} " if int(mini_batches) > 1 else "")
+        + ("--unlock-loop-step0 " if unlock_loop_step0 else "")
+        + (f"--ref-snapshot {ref_snapshot} " if ref_snapshot else "")
+    )
+
+
+def build_collect_cmd(
+    args: argparse.Namespace,
+    *,
+    upstream: str,
+    served_name: str,
+    api_key: str,
+    local_snap: Path,
+    it: int,
+    block_dir: Path,
+    archive: Path,
+) -> list[str]:
+    cmd = [
+        PY,
+        str(ROOT / "scripts/run_rlvr_block.py"),
+        "--upstream", upstream,
+        "--model", served_name,
+        "--api-key", api_key,
+        "--snapshot", str(local_snap),
+        "--arm", "LP",
+        "--depth", str(args.depth),
+        "--effort", "off",
+        "--k", str(args.k),
+        "--target-mixed-groups", str(args.target_mixed_groups),
+        "--max-all-solved-groups", str(args.max_all_solved_groups),
+        "--max-groups", str(args.max_groups),
+        "--max-ops", str(args.max_ops),
+        "--max-episode-tokens", str(args.max_episode_tokens),
+        "--max-context-tokens", str(args.max_context_tokens),
+        "--temperature", "0.8",
+        "--top-p", "1.0",
+        "--top-k", "-1",
+        "--workers", str(args.workers),
+        "--qualified-ids", args.qualified_ids,
+        "--receipts-dir", "results/qualified_train_receipts.json",
+        "--scheduler-state", args.scheduler_state,
+        "--seed", str(2000 + it * 17),
+        "--out-dir", str(block_dir),
+        "--archive", str(archive),
+    ]
+    if int(getattr(args, "max_zero_solve_contrast_groups", 0)) > 0:
+        cmd += ["--max-zero-solve-contrast-groups", str(int(args.max_zero_solve_contrast_groups))]
+    if bool(getattr(args, "v42b_shaping", False)):
+        cmd += ["--v42b-shaping"]
+    return cmd
+
+
 def run_colab_update(
     session: str,
     iter_idx: int,
@@ -168,6 +250,8 @@ def run_colab_update(
     attach: bool = False,
     depth: int = 2,
     behavioral_shaping: bool = False,
+    v42b_shaping: bool = False,
+    mini_batches: int = 1,
     g_state_mult: float = 3.0,
     kl_beta: float = 0.0,
     lam_prog_rl: float = 0.0,
@@ -177,17 +261,18 @@ def run_colab_update(
     head_chunk: int = 256,
 ) -> dict:
     log_path = f"/content/rlvr_{iter_idx:04d}.log"
-    shaping_flag = "--behavioral-shaping" if behavioral_shaping else "--efficiency-shaping"
-    extra_update_flags = (
-        f"{shaping_flag} "
-        f"--default-depth {depth} "
-        f"--head-chunk {head_chunk} "
-        f"--g-state-mult {g_state_mult:.6g} "
-        f"--kl-beta {kl_beta:.6g} "
-        f"--lam-prog-rl {lam_prog_rl:.6g} "
-        f"--margin-prog-rl {margin_prog_rl:.6g} "
-        + ("--unlock-loop-step0 " if unlock_loop_step0 else "")
-        + (f"--ref-snapshot {ref_snapshot} " if ref_snapshot else "")
+    extra_update_flags = build_update_flags(
+        depth=depth,
+        behavioral_shaping=behavioral_shaping,
+        v42b_shaping=v42b_shaping,
+        mini_batches=mini_batches,
+        g_state_mult=g_state_mult,
+        kl_beta=kl_beta,
+        lam_prog_rl=lam_prog_rl,
+        margin_prog_rl=margin_prog_rl,
+        unlock_loop_step0=unlock_loop_step0,
+        ref_snapshot=ref_snapshot,
+        head_chunk=head_chunk,
     )
     if not attach:
         launch = f"""
@@ -263,7 +348,7 @@ subprocess.run("tar -czf /content/lp-{iter_idx:04d}.tar.gz -C $(dirname {remote_
     raise TimeoutError(f"Update {iter_idx} timed out after 90 min")
 
 
-def main() -> None:
+def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser()
     ap.add_argument("--session", default="qwen4-gpu")
     ap.add_argument("--start-iter", type=int, required=True)
@@ -276,6 +361,12 @@ def main() -> None:
     ap.add_argument("--k", type=int, default=4)
     ap.add_argument("--target-mixed-groups", type=int, default=4)
     ap.add_argument("--max-all-solved-groups", type=int, default=1)
+    ap.add_argument(
+        "--max-zero-solve-contrast-groups",
+        type=int,
+        default=0,
+        help="Opt-in: admit up to N high-contrast 0/k shaping groups (spread >= 0.08, weight 0.25)",
+    )
     ap.add_argument("--max-groups", type=int, default=8)
     ap.add_argument("--max-ops", type=int, default=40)
     ap.add_argument("--max-episode-tokens", type=int, default=12288)
@@ -292,14 +383,38 @@ def main() -> None:
     ap.add_argument("--attach-first-update", action="store_true")
     ap.add_argument("--depth", type=int, default=2, choices=(1, 2, 3))
     ap.add_argument("--behavioral-shaping", action="store_true")
+    ap.add_argument(
+        "--v42b-shaping",
+        action="store_true",
+        help="Opt-in: v4.2b shaping (prefix-dup bash, edit-then-verify +0.03, solved-only op-eff +0.05)",
+    )
+    ap.add_argument(
+        "--mini-batches",
+        type=int,
+        default=1,
+        help="Opt-in: split active groups into N GSPO optimizer steps per block (default 1)",
+    )
     ap.add_argument("--g-state-mult", type=float, default=3.0)
     ap.add_argument("--kl-beta", type=float, default=0.0)
     ap.add_argument("--lam-prog-rl", type=float, default=0.0)
     ap.add_argument("--margin-prog-rl", type=float, default=0.002)
     ap.add_argument("--unlock-loop-step0", action="store_true")
-    ap.add_argument("--ref-snapshot", default="")
+    ap.add_argument(
+        "--ref-snapshot",
+        default="",
+        help="Optional remote reference snapshot path for --kl-beta > 0 (e.g. re-anchored lp-0004)",
+    )
     ap.add_argument("--head-chunk", type=int, default=256)
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
+    if args.max_zero_solve_contrast_groups < 0:
+        ap.error("--max-zero-solve-contrast-groups must be >= 0")
+    if args.mini_batches < 1:
+        ap.error("--mini-batches must be >= 1")
+    return args
+
+
+def main(argv=None) -> None:
+    args = parse_args(argv)
 
     remote_snap = args.init_remote_snapshot
     local_snap = Path(args.init_local_snapshot)
@@ -337,34 +452,16 @@ def main() -> None:
             upstream = conn["tunnel_url"] + "/v1"
             api_key = conn["api_key"]
 
-            collect_cmd = [
-                PY,
-                str(ROOT / "scripts/run_rlvr_block.py"),
-                "--upstream", upstream,
-                "--model", served_name,
-                "--api-key", api_key,
-                "--snapshot", str(local_snap),
-                "--arm", "LP",
-                "--depth", str(args.depth),
-                "--effort", "off",
-                "--k", str(args.k),
-                "--target-mixed-groups", str(args.target_mixed_groups),
-                "--max-all-solved-groups", str(args.max_all_solved_groups),
-                "--max-groups", str(args.max_groups),
-                "--max-ops", str(args.max_ops),
-                "--max-episode-tokens", str(args.max_episode_tokens),
-                "--max-context-tokens", str(args.max_context_tokens),
-                "--temperature", "0.8",
-                "--top-p", "1.0",
-                "--top-k", "-1",
-                "--workers", str(args.workers),
-                "--qualified-ids", args.qualified_ids,
-                "--receipts-dir", "results/qualified_train_receipts.json",
-                "--scheduler-state", args.scheduler_state,
-                "--seed", str(2000 + it * 17),
-                "--out-dir", str(block_dir),
-                "--archive", str(archive),
-            ]
+            collect_cmd = build_collect_cmd(
+                args,
+                upstream=upstream,
+                served_name=served_name,
+                api_key=api_key,
+                local_snap=local_snap,
+                it=it,
+                block_dir=block_dir,
+                archive=archive,
+            )
             print("[loop] Running rollout collection:", " ".join(collect_cmd), flush=True)
             rc = subprocess.run(collect_cmd).returncode
             if rc != 0 or not archive.is_file():
@@ -392,6 +489,8 @@ def main() -> None:
             opt_state=opt_state, attach=attach_now,
             depth=args.depth,
             behavioral_shaping=args.behavioral_shaping,
+            v42b_shaping=args.v42b_shaping,
+            mini_batches=args.mini_batches,
             g_state_mult=args.g_state_mult,
             kl_beta=args.kl_beta,
             lam_prog_rl=args.lam_prog_rl,

@@ -6,6 +6,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -124,9 +125,82 @@ def _peak_context_tokens(episode):
 
 _EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
+_CD_PREFIX_RE = re.compile(r"^\s*cd\s+(?:'[^']*'|\"[^\"]*\"|\S+)\s*(?:&&|;)\s*")
+_TAIL_PIPE_RE = re.compile(r"\s*\|\s*(?:head|tail|wc|sort|uniq)\b.*$")
+_SED_RANGE_RE = re.compile(r"\b\d+(?:,\d+)?p\b")
+_NUM_ARG_RE = re.compile(r"(?<=[\s,:=-])\d+(?=\b)")
+_PATH_TOKEN_RE = re.compile(
+    r"(?:^|(?<=[\s'\"=]))(?:"
+    r"\.{0,2}/[^\s'\"|;&)]+"
+    r"|[^\s'\"|;&)]+/[^\s'\"|;&)]*"
+    r"|[A-Za-z0-9_.*-]+\.(?:py|ts|tsx|js|jsx|mjs|cjs|rs|go|c|cc|cpp|h|hpp|java|kt|rb|php|cs|swift|sh|json|ya?ml|toml|xml|md|txt|sql|css|scss|html|cfg|ini)(?=$|[\s'\"|;&)])"
+    r")"
+)
+_VERIFY_CMD_RE = re.compile(
+    r"(?i)(?:^|&&|\|\||;|\||\(|\n)\s*"
+    r"(?:[A-Za-z_][A-Za-z0-9_]*=(?:'[^']*'|\"[^\"]*\"|\S+)\s+)*"
+    r"(?:(?:env|time|nice|xvfb-run|npx|poetry\s+run|uv\s+run|pipenv\s+run|bundle\s+exec)\s+"
+    r"|timeout\s+(?:-[^\s]+\s+)*\S+\s+)*"
+    r"(?:[^\s;&|()\"']*/)?(?:"
+    r"pytest|py\.test"
+    r"|cargo(?:\s+(?:test|check|build|clippy|nextest))?"
+    r"|go\s+(?:test|build|vet)"
+    r"|(?:npm|yarn|pnpm|bun)\s+(?:test|run\s+(?:test|build|check|lint|typecheck|tsc))"
+    r"|vitest|jest|mocha|tsc|ava|tap|uvu|playwright"
+    r"|python(?:3(?:\.\d+)?)?\s+-m\s+(?:pytest|unittest|mypy|py_compile)"
+    r"|make\s+(?:test|check|build|lint)"
+    r"|tox|nox|ctest|ninja|rspec|phpunit|mix\s+test|deno\s+test"
+    r"|mvn\s+(?:test|compile|verify)|gradlew?\s+(?:test|check|build)|dotnet\s+(?:test|build)"
+    r")(?=$|[\s;&|()\"'])"
+)
+
+
+def _extract_bash_command(args) -> str:
+    if isinstance(args, dict):
+        return str(args.get("command", ""))
+    if isinstance(args, str):
+        s = args.strip()
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+                if isinstance(obj, dict) and "command" in obj:
+                    return str(obj["command"])
+            except Exception:
+                pass
+        return s
+    return str(args)
+
+
+def normalize_bash_prefix(command: str) -> str:
+    """Normalize a bash command into a <=40-char skeleton prefix for near-duplicate loop detection."""
+    cmd = str(command or "").strip()
+    if not cmd:
+        return ""
+    while True:
+        m = _CD_PREFIX_RE.match(cmd)
+        if not m:
+            break
+        cmd = cmd[m.end() :]
+    primary = re.split(r"\s*;\s*", cmd, maxsplit=1)[0]
+    primary = _TAIL_PIPE_RE.sub("", primary)
+    primary = re.sub(r"\s*2>&1\b", "", primary)
+    primary = _SED_RANGE_RE.sub("<L>p", primary)
+    primary = _NUM_ARG_RE.sub("<N>", primary)
+    primary = _PATH_TOKEN_RE.sub("<PATH>", primary)
+    compact = re.sub(r"\s+", "", primary)
+    compact = re.sub(r"(?:<PATH>)+", "<PATH>", compact)
+    return compact[:40]
+
+
+def is_verify_bash_command(command: str) -> bool:
+    """Return True if a bash command invokes a build, typecheck, lint, or test verifier."""
+    return bool(_VERIFY_CMD_RE.search(str(command or "")))
+
 
 def episode_behavior_metrics(episode):
-    """Extract behavioral progress stats (patch_bytes, edits, nf_txt_ratio, dup_bash_ratio)."""
+    """Extract behavioral progress stats (patch_bytes, edits, nf_txt_ratio, dup_bash_ratio,
+    prefix_dup_bash_ratio, verified_after_edit).
+    """
     samples = episode.get("samples") or []
     edits = episode.get("edits")
     if edits is None:
@@ -156,33 +230,64 @@ def episode_behavior_metrics(episode):
         nf_txt_ratio = (nf_with_txt / nf_total) if nf_total > 0 else 1.0
 
     dup_bash_ratio = episode.get("dup_bash_ratio")
-    if dup_bash_ratio is None:
+    prefix_dup_bash_ratio = episode.get("prefix_dup_bash_ratio")
+    verified_after_edit = episode.get("verified_after_edit")
+    if dup_bash_ratio is None or prefix_dup_bash_ratio is None or verified_after_edit is None:
         seen_bash = set()
+        seen_prefix = set()
         total_bash = 0
         dup_bash = 0
+        prefix_dup_bash = 0
+        saw_edit = False
+        saw_verify_after_edit = False
         for turn in samples:
             for tc in turn.get("tool_calls") or ():
                 fn = (tc.get("function") or {}).get("name")
-                if fn == "bash":
+                if fn in ("edit", "write"):
+                    saw_edit = True
+                    # Re-running a build/test verifier after a new edit is healthy iteration, not spinning.
+                    seen_prefix = {k for k in seen_prefix if not k.startswith("VERIFY:")}
+                elif fn == "bash":
                     total_bash += 1
                     args = (tc.get("function") or {}).get("arguments", "")
                     key = " ".join(str(args).split())
                     if key in seen_bash:
                         dup_bash += 1
                     seen_bash.add(key)
-        dup_bash_ratio = (dup_bash / total_bash) if total_bash > 0 else 0.0
+
+                    cmd = _extract_bash_command(args)
+                    is_verify = is_verify_bash_command(cmd)
+                    if saw_edit and is_verify:
+                        saw_verify_after_edit = True
+                    pkey = normalize_bash_prefix(cmd)
+                    if pkey:
+                        tagged_pkey = f"VERIFY:{pkey}" if is_verify else pkey
+                        if tagged_pkey in seen_prefix:
+                            prefix_dup_bash += 1
+                        seen_prefix.add(tagged_pkey)
+        if dup_bash_ratio is None:
+            dup_bash_ratio = (dup_bash / total_bash) if total_bash > 0 else 0.0
+        if prefix_dup_bash_ratio is None:
+            prefix_dup_bash_ratio = (prefix_dup_bash / total_bash) if total_bash > 0 else 0.0
+        if verified_after_edit is None:
+            verified_after_edit = saw_verify_after_edit
 
     return {
         "patch_bytes": int(patch_bytes),
         "edits": int(edits),
         "nf_txt_ratio": float(nf_txt_ratio),
         "dup_bash_ratio": float(dup_bash_ratio),
+        "prefix_dup_bash_ratio": float(prefix_dup_bash_ratio),
+        "verified_after_edit": bool(verified_after_edit),
     }
 
 
-def shaped_reward(episode, efficiency_shaping=False, *, behavioral_shaping=False):
+def shaped_reward(episode, efficiency_shaping=False, *, behavioral_shaping=False, v42b_shaping=False):
     """Reward shaping.
 
+    - `v42b_shaping=True` (v4.2b-Pi): `out_pen=0.0`, prefix-dup bash penalty, edit-then-verify
+      (+0.03), and solved-only op-efficiency (+0.05 * max(0, 1 - ops / max_ops)), strictly
+      bounded inside `[-0.14, +0.10]` so binary verifier reward `R in {0, 1}` always dominates.
     - `behavioral_shaping=True` (v4.2-Pi): `out_pen=0.0`, bounded progress/anti-silence/anti-dup
       shaping strictly inside `[-0.12, +0.08]` so binary verifier reward `R in {0, 1}` dominates.
     - `efficiency_shaping=True` (v1): strictly verifier-gated efficiency bonus (0.0 when reward == 0).
@@ -190,6 +295,27 @@ def shaped_reward(episode, efficiency_shaping=False, *, behavioral_shaping=False
     s = episode["reward"]
     if type(s) not in (int, float) or s not in (0, 1):
         raise ValueError("Verifier rewards must be binary")
+    if v42b_shaping:
+        m = episode_behavior_metrics(episode)
+        budget = episode.get("budget") or {}
+        max_ops = float(
+            budget.get("max_primitive_ops")
+            or budget.get("max_ops")
+            or budget.get("max_turns")
+            or 56
+        )
+        ops = float(episode.get("primitive_ops", episode.get("turns", 0)))
+        op_eff = (0.05 * max(0.0, min(1.0, 1.0 - ops / max(1.0, max_ops)))) if s == 1 else 0.0
+        eff_dup = max(m["dup_bash_ratio"], m["prefix_dup_bash_ratio"])
+        r_shape = (
+            (0.02 if (m["patch_bytes"] > 0 and m["edits"] >= 1) else 0.0)
+            + (0.03 if (m["edits"] >= 1 and m["verified_after_edit"]) else 0.0)
+            + op_eff
+            - (0.06 if (m["nf_txt_ratio"] < 0.20 and m["edits"] == 0) else 0.0)
+            - 0.08 * min(1.0, 3.0 * eff_dup)
+        )
+        r_shape = max(-0.14, min(0.10, r_shape))
+        return float(s) + r_shape
     if behavioral_shaping:
         m = episode_behavior_metrics(episode)
         r_shape = (
@@ -213,24 +339,29 @@ def shaped_reward(episode, efficiency_shaping=False, *, behavioral_shaping=False
     return float(s) * (1.0 + ops_bonus - out_pen - ctx_pen)
 
 
-def relative_advantages(episodes, efficiency_shaping=False, *, behavioral_shaping=False):
+def relative_advantages(episodes, efficiency_shaping=False, *, behavioral_shaping=False, v42b_shaping=False):
     successes = [e["reward"] for e in episodes]
     if any(type(s) not in (int, float) or s not in (0, 1) for s in successes):
         raise ValueError("Verifier rewards must be binary")
     n = len(episodes)
     n_solved = sum(1 for s in successes if s == 1)
-    if behavioral_shaping:
+    if behavioral_shaping or v42b_shaping:
         rewards = torch.tensor(
-            [shaped_reward(e, False, behavioral_shaping=True) for e in episodes], dtype=torch.float64
+            [
+                shaped_reward(e, False, behavioral_shaping=behavioral_shaping, v42b_shaping=v42b_shaping)
+                for e in episodes
+            ],
+            dtype=torch.float64,
         )
         centered = rewards - rewards.mean()
         if float(centered.abs().max()) == 0.0:
             return torch.zeros(n, dtype=torch.float64)
         if n_solved == 0:
-            # Shaping-only 0/4 contrast; caller scales this group by 0.25x relative to solve groups.
+            # Shaping-only 0/k contrast; caller scales this group by 0.25x relative to solve groups.
             denom = max(float(rewards.std(unbiased=False)), 0.08)
             return (centered / denom).clamp(-1.0, 1.0)
         if n_solved == n:
+            # Dr. GRPO fixed-denom clamping prevents all-solved over-compression shocks.
             return (centered / 0.50).clamp(-0.25, 0.25)
         denom = max(float(rewards.std(unbiased=False)), 0.25)
         return centered / denom
@@ -662,6 +793,34 @@ def _kl_penalty_k3(lp, ref_lp):
     return (log_ratio.exp() - log_ratio - 1.0).mean()
 
 
+def _resolve_group_weights(groups, explicit_weights, *, use_behavioral, shaping_only_group_weight):
+    if explicit_weights is not None:
+        if len(explicit_weights) != len(groups):
+            raise ValueError(
+                f"group_weights length ({len(explicit_weights)}) must match groups length ({len(groups)})"
+            )
+    resolved = []
+    for gi, group in enumerate(groups):
+        if explicit_weights is not None:
+            w = float(explicit_weights[gi])
+        else:
+            ep_weights = [
+                e["group_weight"] for e in group if "group_weight" in e and e["group_weight"] is not None
+            ]
+            if ep_weights:
+                if len({float(v) for v in ep_weights}) != 1:
+                    raise ValueError(f"Inconsistent per-episode group_weight within group {gi}")
+                w = float(ep_weights[0])
+            elif use_behavioral and all(e["reward"] == 0 for e in group):
+                w = float(shaping_only_group_weight)
+            else:
+                w = 1.0
+        if not math.isfinite(w) or w <= 0.0:
+            raise ValueError(f"Group weight for group {gi} must be finite and positive, got {w!r}")
+        resolved.append(w)
+    return resolved
+
+
 def train_rlvr_update(
     bindings,
     groups,
@@ -673,7 +832,10 @@ def train_rlvr_update(
     objective="grpo",
     efficiency_shaping=False,
     behavioral_shaping=False,
+    v42b_shaping=False,
     shaping_only_group_weight=0.25,
+    group_weights=None,
+    mini_batches=1,
     clip_low=None,
     clip_high=None,
     kl_beta=0.0,
@@ -684,13 +846,16 @@ def train_rlvr_update(
     clip_groups=None,
     unlock_loop_step0=False,
 ):
-    """One on-policy coalesced epoch with single-pass parity gate, optional Depth-Contrastive GSPO,
-    behavioral anti-silence shaping, and rollback before optimizer.step().
+    """One coalesced on-policy block update with single-pass parity gate, optional Depth-Contrastive
+    GSPO, v4.2/v4.2b behavioral shaping, per-group weights, multi-mini-batch stepping, and rollback.
     """
     if objective not in ("grpo", "gspo"):
         raise ValueError("Unknown policy objective")
     if kl_beta < 0 or lam_prog_rl < 0:
         raise ValueError("kl_beta and lam_prog_rl must be non-negative")
+    if isinstance(mini_batches, bool) or int(mini_batches) < 1:
+        raise ValueError("mini_batches must be an integer >= 1")
+    mini_batches = int(mini_batches)
     lo = (0.85 if objective == "gspo" else 0.8) if clip_low is None else float(clip_low)
     hi = (1.15 if objective == "gspo" else 1.2) if clip_high is None else float(clip_high)
     if not (0.0 < lo <= 1.0 <= hi):
@@ -705,8 +870,18 @@ def train_rlvr_update(
         p.requires_grad_(joint)
     optimizer.zero_grad(set_to_none=True)
 
+    use_behavioral = bool(behavioral_shaping or v42b_shaping)
     signals = [
-        (g, relative_advantages(g, efficiency_shaping, behavioral_shaping=behavioral_shaping)) for g in groups
+        (
+            g,
+            relative_advantages(
+                g,
+                efficiency_shaping,
+                behavioral_shaping=behavioral_shaping,
+                v42b_shaping=v42b_shaping,
+            ),
+        )
+        for g in groups
     ]
     active_group_indices = {gi for gi, (_, a) in enumerate(signals) if bool(a.any())}
     mixed_groups = sum(1 for g, _ in signals if 0 < sum(e["reward"] for e in g) < len(g))
@@ -716,19 +891,19 @@ def train_rlvr_update(
     shaping_only_zero_groups = sum(
         1 for gi in active_group_indices if all(e["reward"] == 0 for e in groups[gi])
     )
-    group_weights = {}
-    for gi in active_group_indices:
-        if behavioral_shaping and all(e["reward"] == 0 for e in groups[gi]):
-            group_weights[gi] = float(shaping_only_group_weight)
-        else:
-            group_weights[gi] = 1.0
-    total_group_weight = sum(group_weights.values())
+    resolved_weights = _resolve_group_weights(
+        groups,
+        group_weights,
+        use_behavioral=use_behavioral,
+        shaping_only_group_weight=shaping_only_group_weight,
+    )
 
     stats = dict(
         objective=objective,
         arm=arm,
         efficiency_shaping=efficiency_shaping,
         behavioral_shaping=behavioral_shaping,
+        v42b_shaping=bool(v42b_shaping),
         attempts=sum(map(len, groups)),
         solves=sum(e["reward"] for g in groups for e in g),
         groups=len(groups),
@@ -736,6 +911,10 @@ def train_rlvr_update(
         active_groups=len(active_group_indices),
         all_solved_efficiency_groups=all_solved_active,
         shaping_only_zero_groups=shaping_only_zero_groups,
+        group_weights=resolved_weights,
+        mini_batches=mini_batches,
+        mini_batches_executed=0,
+        optimizer_steps=0,
         clip_bounds=[lo, hi],
         kl_beta=float(kl_beta),
         lam_prog_rl=float(lam_prog_rl),
@@ -761,8 +940,39 @@ def train_rlvr_update(
             turns_replayed += len(episode["samples"])
             chains_replayed += len(chains)
 
-    all_new, all_old, all_greedy, all_behavior_greedy = [], [], [], []
-    total_loss = 0.0
+    active_order = [gi for gi in range(len(groups)) if gi in active_group_indices]
+    inactive_order = [gi for gi in range(len(groups)) if gi not in active_group_indices]
+    effective_mini_batches = min(mini_batches, len(active_order))
+    # Interleaved strided split balances mixed, all-solved, and 0/k contrast groups across mini-batches.
+    mb_active_splits = [active_order[mb::effective_mini_batches] for mb in range(effective_mini_batches)]
+    mb_group_lists = [
+        sorted(mb_active_splits[0] + inactive_order),
+        *mb_active_splits[1:],
+    ]
+
+    can_depth_contrast = (
+        float(lam_prog_rl) > 0.0
+        and bindings.hidden_with_exits is not None
+        and bindings.coda_from_exit is not None
+    )
+    params = [*bindings.pi, *(bindings.loop if joint else ())]
+
+    saved_params = None
+    saved_opt_state = None
+    if effective_mini_batches > 1:
+        saved_params = [p.detach().cpu().clone() for p in params]
+        raw_opt = optimizer.state_dict()
+        saved_opt_state = {
+            "state": {
+                k: {
+                    sk: (sv.detach().cpu().clone() if isinstance(sv, torch.Tensor) else sv)
+                    for sk, sv in v.items()
+                }
+                for k, v in raw_opt["state"].items()
+            },
+            "param_groups": [dict(pg) for pg in raw_opt["param_groups"]],
+        }
+
     clip_weighted_sum = 0.0
     clip_weight_total = 0.0
     kl_weighted_sum = 0.0
@@ -770,220 +980,293 @@ def train_rlvr_update(
     prog_loss_sum = 0.0
     prog_gain_sum = 0.0
     prog_count = 0
-
-    def record_parity(chain, chain_outputs, label=""):
-        t_new, t_old = [], []
-        for t, (lp_t, top_t) in zip(chain, chain_outputs, strict=True):
-            n_t = lp_t.detach().cpu().double()
-            o_t = torch.as_tensor(t["chosen_logprobs"], dtype=torch.float64)
-            all_new.append(n_t)
-            all_old.append(o_t)
-            all_greedy.append(top_t.detach().cpu())
-            all_behavior_greedy.extend(t["greedy_ids"])
-            t_new.append(n_t)
-            t_old.append(o_t)
-        if t_new:
-            diff = torch.cat(t_new) - torch.cat(t_old)
-            peak_gb = (torch.cuda.max_memory_allocated() / 1024**3) if torch.cuda.is_available() else 0.0
-            print(
-                f"[RLVR {label}] S={len(chain_input_ids(chain)):5d} tok={len(diff):5d} "
-                f"mean_abs={float(diff.abs().mean()):.4f} bias={float(diff.mean()):+.4f} peak={peak_gb:.1f}GiB",
-                file=sys.stderr,
-                flush=True,
-            )
-
-    can_depth_contrast = (
-        float(lam_prog_rl) > 0.0
-        and bindings.hidden_with_exits is not None
-        and bindings.coda_from_exit is not None
-    )
+    mb_losses = []
+    mb_norms = []
+    per_mini_batch = []
+    last_group_grad_norms = None
+    steps_taken = 0
 
     try:
-        for gi, (group, advantages) in enumerate(signals):
-            is_active = gi in active_group_indices
-            weight = (group_weights[gi] / (total_group_weight * len(group))) if is_active else 0.0
-            for ei, (episode, adv) in enumerate(zip(group, advantages.tolist())):
-                chains = ep_chains[(gi, ei)]
-                depth = episode["metadata"]["depth"]
-                n = sum(len(t["chosen_logprobs"]) for t in episode["samples"])
-                if not is_active or (adv == 0.0 and kl_beta == 0.0):
-                    with torch.no_grad():
-                        for ci, chain in enumerate(chains):
-                            outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
-                            record_parity(chain, outs, f"g{gi}e{ei}c{ci}-skip")
-                            del outs
-                    continue
-                use_prog = can_depth_contrast and depth >= 3 and adv > 0.0
-                if objective == "gspo" and len(chains) == 1:
-                    chain = chains[0]
-                    t2_nll = None
-                    if use_prog:
-                        outs, t2_nll = replay_chain_with_t2_baseline(bindings, chain, depth, head_chunk=head_chunk)
-                    else:
-                        outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
-                    record_parity(chain, outs, f"g{gi}e{ei}c0-adv{adv:+.2f}")
-                    lp = torch.cat([x[0] for x in outs])
-                    old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
-                    loss, cstats = clipped_policy_loss(
-                        lp, old, adv, "gspo", clip_low=lo, clip_high=hi, return_stats=True
+        for mb_idx, mb_groups in enumerate(mb_group_lists):
+            optimizer.zero_grad(set_to_none=True)
+            mb_active = [gi for gi in mb_groups if gi in active_group_indices]
+            mb_total_group_weight = sum(resolved_weights[gi] for gi in mb_active)
+
+            all_new, all_old, all_greedy, all_behavior_greedy = [], [], [], []
+            mb_loss = 0.0
+            mb_clip_sum = 0.0
+            mb_clip_wt = 0.0
+            mb_ratio_sum = 0.0
+
+            def record_parity(chain, chain_outputs, label=""):
+                t_new, t_old = [], []
+                for t, (lp_t, top_t) in zip(chain, chain_outputs, strict=True):
+                    n_t = lp_t.detach().cpu().double()
+                    o_t = torch.as_tensor(t["chosen_logprobs"], dtype=torch.float64)
+                    all_new.append(n_t)
+                    all_old.append(o_t)
+                    all_greedy.append(top_t.detach().cpu())
+                    all_behavior_greedy.extend(t["greedy_ids"])
+                    t_new.append(n_t)
+                    t_old.append(o_t)
+                if t_new:
+                    diff = torch.cat(t_new) - torch.cat(t_old)
+                    peak_gb = (torch.cuda.max_memory_allocated() / 1024**3) if torch.cuda.is_available() else 0.0
+                    print(
+                        f"[RLVR {label}] S={len(chain_input_ids(chain)):5d} tok={len(diff):5d} "
+                        f"mean_abs={float(diff.abs().mean()):.4f} bias={float(diff.mean()):+.4f} peak={peak_gb:.1f}GiB",
+                        file=sys.stderr,
+                        flush=True,
                     )
-                    clip_weighted_sum += cstats["clip_fraction"]
-                    clip_weight_total += 1.0
-                    if t2_nll is not None:
-                        nll_t3 = -lp.mean()
-                        prog_term = F.relu(nll_t3 - t2_nll + float(margin_prog_rl))
-                        prog_loss_sum += float(prog_term.detach())
-                        prog_gain_sum += float(t2_nll - float(nll_t3.detach()))
-                        prog_count += 1
-                        loss = loss + float(lam_prog_rl) * prog_term
-                    if kl_beta > 0.0:
-                        ref_lp = (
-                            ref_logprobs[(gi, ei, 0)]
-                            if ref_logprobs is not None and (gi, ei, 0) in ref_logprobs
-                            else old
-                        )
-                        kl = _kl_penalty_k3(lp, ref_lp)
-                        kl_weighted_sum += float(kl.detach()) * len(lp)
-                        kl_token_total += len(lp)
-                        loss = loss + kl_beta * kl
-                    total_loss += weight * float(loss.detach())
-                    (weight * loss).backward()
-                    del outs, lp, old, loss
-                elif objective == "gspo":
-                    with torch.no_grad():
-                        seq_deltas = []
-                        for chain in chains:
-                            outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
-                            for t, (lp_t, _) in zip(chain, outs, strict=True):
-                                seq_deltas.append(
-                                    lp_t.detach().cpu().double()
-                                    - torch.as_tensor(t["chosen_logprobs"], dtype=torch.float64)
-                                )
-                            del outs
-                    mean_ratio = torch.tensor(
-                        float(torch.cat(seq_deltas).mean()), requires_grad=True, dtype=torch.float64
-                    )
-                    seq_loss, cstats = clipped_policy_loss(
-                        mean_ratio, 0.0, adv, "gspo", clip_low=lo, clip_high=hi, return_stats=True
-                    )
-                    (slope,) = torch.autograd.grad(seq_loss, mean_ratio)
-                    total_loss += weight * float(seq_loss.detach())
-                    clip_weighted_sum += cstats["clip_fraction"]
-                    clip_weight_total += 1.0
-                    for ci, chain in enumerate(chains):
+
+            for gi in mb_groups:
+                group, advantages = signals[gi]
+                is_active = gi in active_group_indices
+                weight = (resolved_weights[gi] / (mb_total_group_weight * len(group))) if is_active else 0.0
+                for ei, (episode, adv) in enumerate(zip(group, advantages.tolist())):
+                    chains = ep_chains[(gi, ei)]
+                    depth = episode["metadata"]["depth"]
+                    n = sum(len(t["chosen_logprobs"]) for t in episode["samples"])
+                    if not is_active or (adv == 0.0 and kl_beta == 0.0):
+                        with torch.no_grad():
+                            for ci, chain in enumerate(chains):
+                                outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                                record_parity(chain, outs, f"mb{mb_idx}g{gi}e{ei}c{ci}-skip")
+                                del outs
+                        continue
+                    use_prog = can_depth_contrast and depth >= 3 and adv > 0.0
+                    if objective == "gspo" and len(chains) == 1:
+                        chain = chains[0]
                         t2_nll = None
                         if use_prog:
-                            outs, t2_nll = replay_chain_with_t2_baseline(bindings, chain, depth, head_chunk=head_chunk)
-                        else:
-                            outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
-                        record_parity(chain, outs, f"g{gi}e{ei}c{ci}-adv{adv:+.2f}")
-                        lp = torch.cat([x[0] for x in outs])
-                        loss_c = lp.sum() * (float(slope) / n)
-                        if t2_nll is not None:
-                            nll_t3 = -lp.mean()
-                            prog_term = F.relu(nll_t3 - t2_nll + float(margin_prog_rl)) * (len(lp) / n)
-                            prog_loss_sum += float(prog_term.detach())
-                            prog_gain_sum += float(t2_nll - float(nll_t3.detach()))
-                            prog_count += 1
-                            loss_c = loss_c + float(lam_prog_rl) * prog_term
-                            total_loss += weight * float(lam_prog_rl) * float(prog_term.detach())
-                        if kl_beta > 0.0:
-                            old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
-                            ref_lp = (
-                                ref_logprobs[(gi, ei, ci)]
-                                if ref_logprobs is not None and (gi, ei, ci) in ref_logprobs
-                                else old
+                            outs, t2_nll = replay_chain_with_t2_baseline(
+                                bindings, chain, depth, head_chunk=head_chunk
                             )
-                            kl = _kl_penalty_k3(lp, ref_lp)
-                            kl_weighted_sum += float(kl.detach()) * len(lp)
-                            kl_token_total += len(lp)
-                            kl_term = kl_beta * kl * (len(lp) / n)
-                            total_loss += weight * float(kl_term.detach())
-                            loss_c = loss_c + kl_term
-                        (weight * loss_c).backward()
-                        del outs, lp, loss_c
-                else:
-                    for ci, chain in enumerate(chains):
-                        t2_nll = None
-                        if use_prog:
-                            outs, t2_nll = replay_chain_with_t2_baseline(bindings, chain, depth, head_chunk=head_chunk)
                         else:
                             outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
-                        record_parity(chain, outs, f"g{gi}e{ei}c{ci}-adv{adv:+.2f}")
+                        record_parity(chain, outs, f"mb{mb_idx}g{gi}e{ei}c0-adv{adv:+.2f}")
                         lp = torch.cat([x[0] for x in outs])
                         old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
-                        loss_c, cstats = clipped_policy_loss(
-                            lp, old, adv, "grpo", clip_low=lo, clip_high=hi, return_stats=True
+                        loss, cstats = clipped_policy_loss(
+                            lp, old, adv, "gspo", clip_low=lo, clip_high=hi, return_stats=True
                         )
-                        clip_weighted_sum += cstats["clip_fraction"] * len(lp)
-                        clip_weight_total += float(len(lp))
+                        clip_weighted_sum += cstats["clip_fraction"]
+                        clip_weight_total += 1.0
+                        mb_clip_sum += cstats["clip_fraction"]
+                        mb_clip_wt += 1.0
+                        mb_ratio_sum += cstats["mean_ratio"]
                         if t2_nll is not None:
                             nll_t3 = -lp.mean()
                             prog_term = F.relu(nll_t3 - t2_nll + float(margin_prog_rl))
                             prog_loss_sum += float(prog_term.detach())
                             prog_gain_sum += float(t2_nll - float(nll_t3.detach()))
                             prog_count += 1
-                            loss_c = loss_c + float(lam_prog_rl) * prog_term
+                            loss = loss + float(lam_prog_rl) * prog_term
                         if kl_beta > 0.0:
                             ref_lp = (
-                                ref_logprobs[(gi, ei, ci)]
-                                if ref_logprobs is not None and (gi, ei, ci) in ref_logprobs
+                                ref_logprobs[(gi, ei, 0)]
+                                if ref_logprobs is not None and (gi, ei, 0) in ref_logprobs
                                 else old
                             )
                             kl = _kl_penalty_k3(lp, ref_lp)
                             kl_weighted_sum += float(kl.detach()) * len(lp)
                             kl_token_total += len(lp)
-                            loss_c = loss_c + kl_beta * kl
-                        scaled = loss_c * (len(lp) / n)
-                        total_loss += weight * float(scaled.detach())
-                        (weight * scaled).backward()
-                        del outs, lp, old, loss_c, scaled
+                            loss = loss + kl_beta * kl
+                        mb_loss += weight * float(loss.detach())
+                        (weight * loss).backward()
+                        del outs, lp, old, loss
+                    elif objective == "gspo":
+                        with torch.no_grad():
+                            seq_deltas = []
+                            for chain in chains:
+                                outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                                for t, (lp_t, _) in zip(chain, outs, strict=True):
+                                    seq_deltas.append(
+                                        lp_t.detach().cpu().double()
+                                        - torch.as_tensor(t["chosen_logprobs"], dtype=torch.float64)
+                                    )
+                                del outs
+                        mean_ratio = torch.tensor(
+                            float(torch.cat(seq_deltas).mean()), requires_grad=True, dtype=torch.float64
+                        )
+                        seq_loss, cstats = clipped_policy_loss(
+                            mean_ratio, 0.0, adv, "gspo", clip_low=lo, clip_high=hi, return_stats=True
+                        )
+                        (slope,) = torch.autograd.grad(seq_loss, mean_ratio)
+                        mb_loss += weight * float(seq_loss.detach())
+                        clip_weighted_sum += cstats["clip_fraction"]
+                        clip_weight_total += 1.0
+                        mb_clip_sum += cstats["clip_fraction"]
+                        mb_clip_wt += 1.0
+                        mb_ratio_sum += cstats["mean_ratio"]
+                        for ci, chain in enumerate(chains):
+                            t2_nll = None
+                            if use_prog:
+                                outs, t2_nll = replay_chain_with_t2_baseline(
+                                    bindings, chain, depth, head_chunk=head_chunk
+                                )
+                            else:
+                                outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                            record_parity(chain, outs, f"mb{mb_idx}g{gi}e{ei}c{ci}-adv{adv:+.2f}")
+                            lp = torch.cat([x[0] for x in outs])
+                            loss_c = lp.sum() * (float(slope) / n)
+                            if t2_nll is not None:
+                                nll_t3 = -lp.mean()
+                                prog_term = F.relu(nll_t3 - t2_nll + float(margin_prog_rl)) * (len(lp) / n)
+                                prog_loss_sum += float(prog_term.detach())
+                                prog_gain_sum += float(t2_nll - float(nll_t3.detach()))
+                                prog_count += 1
+                                loss_c = loss_c + float(lam_prog_rl) * prog_term
+                                mb_loss += weight * float(lam_prog_rl) * float(prog_term.detach())
+                            if kl_beta > 0.0:
+                                old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
+                                ref_lp = (
+                                    ref_logprobs[(gi, ei, ci)]
+                                    if ref_logprobs is not None and (gi, ei, ci) in ref_logprobs
+                                    else old
+                                )
+                                kl = _kl_penalty_k3(lp, ref_lp)
+                                kl_weighted_sum += float(kl.detach()) * len(lp)
+                                kl_token_total += len(lp)
+                                kl_term = kl_beta * kl * (len(lp) / n)
+                                mb_loss += weight * float(kl_term.detach())
+                                loss_c = loss_c + kl_term
+                            (weight * loss_c).backward()
+                            del outs, lp, loss_c
+                    else:
+                        for ci, chain in enumerate(chains):
+                            t2_nll = None
+                            if use_prog:
+                                outs, t2_nll = replay_chain_with_t2_baseline(
+                                    bindings, chain, depth, head_chunk=head_chunk
+                                )
+                            else:
+                                outs = replay_chain(bindings, chain, depth, head_chunk=head_chunk)
+                            record_parity(chain, outs, f"mb{mb_idx}g{gi}e{ei}c{ci}-adv{adv:+.2f}")
+                            lp = torch.cat([x[0] for x in outs])
+                            old = lp.new_tensor([v for t in chain for v in t["chosen_logprobs"]])
+                            loss_c, cstats = clipped_policy_loss(
+                                lp, old, adv, "grpo", clip_low=lo, clip_high=hi, return_stats=True
+                            )
+                            clip_weighted_sum += cstats["clip_fraction"] * len(lp)
+                            clip_weight_total += float(len(lp))
+                            mb_clip_sum += cstats["clip_fraction"] * len(lp)
+                            mb_clip_wt += float(len(lp))
+                            mb_ratio_sum += cstats["mean_ratio"] * len(lp)
+                            if t2_nll is not None:
+                                nll_t3 = -lp.mean()
+                                prog_term = F.relu(nll_t3 - t2_nll + float(margin_prog_rl))
+                                prog_loss_sum += float(prog_term.detach())
+                                prog_gain_sum += float(t2_nll - float(nll_t3.detach()))
+                                prog_count += 1
+                                loss_c = loss_c + float(lam_prog_rl) * prog_term
+                            if kl_beta > 0.0:
+                                ref_lp = (
+                                    ref_logprobs[(gi, ei, ci)]
+                                    if ref_logprobs is not None and (gi, ei, ci) in ref_logprobs
+                                    else old
+                                )
+                                kl = _kl_penalty_k3(lp, ref_lp)
+                                kl_weighted_sum += float(kl.detach()) * len(lp)
+                                kl_token_total += len(lp)
+                                loss_c = loss_c + kl_beta * kl
+                            scaled = loss_c * (len(lp) / n)
+                            mb_loss += weight * float(scaled.detach())
+                            (weight * scaled).backward()
+                            del outs, lp, old, loss_c, scaled
 
-        all_new_t = torch.cat(all_new)
-        all_old_t = torch.cat(all_old)
-        all_greedy_t = torch.cat(all_greedy)
-        mean_logp_bias = float((all_new_t - all_old_t).mean())
-        stats["mean_logp_bias"] = mean_logp_bias
-        diff_abs = (all_new_t - all_old_t).abs()
-        g_agree = float((all_greedy_t == torch.as_tensor(all_behavior_greedy)).double().mean())
-        print(
-            f"[RLVR TOTAL PARITY] n={len(all_new_t)} mean_abs={float(diff_abs.mean()):.4f} "
-            f"p95={float(torch.quantile(diff_abs, 0.95)):.4f} bias={mean_logp_bias:+.4f} greedy={g_agree:.4f}",
-            file=sys.stderr,
-            flush=True,
-        )
-        stats["parity"] = parity_gate(all_new_t, all_old_t, all_greedy_t, all_behavior_greedy)
-
-        params = [*bindings.pi, *(bindings.loop if joint else ())]
-        for name, group in [("Pi", bindings.pi), ("loop", bindings.loop if joint else ())]:
-            if group and not any(p.grad is not None and torch.count_nonzero(p.grad) for p in group):
-                raise FloatingPointError(f"No policy gradient reached {name}")
-
-        if clip_groups:
-            group_norms = {}
-            for gname, gparams in clip_groups.items():
-                active = [p for p in gparams if p.requires_grad and p.grad is not None]
-                group_norms[gname] = (
-                    float(torch.nn.utils.clip_grad_norm_(active, 1.0, error_if_nonfinite=True)) if active else 0.0
+            if mb_idx == 0:
+                all_new_t = torch.cat(all_new)
+                all_old_t = torch.cat(all_old)
+                all_greedy_t = torch.cat(all_greedy)
+                mean_logp_bias = float((all_new_t - all_old_t).mean())
+                stats["mean_logp_bias"] = mean_logp_bias
+                diff_abs = (all_new_t - all_old_t).abs()
+                g_agree = float((all_greedy_t == torch.as_tensor(all_behavior_greedy)).double().mean())
+                print(
+                    f"[RLVR TOTAL PARITY] n={len(all_new_t)} mean_abs={float(diff_abs.mean()):.4f} "
+                    f"p95={float(torch.quantile(diff_abs, 0.95)):.4f} bias={mean_logp_bias:+.4f} greedy={g_agree:.4f}",
+                    file=sys.stderr,
+                    flush=True,
                 )
-            norm = math.sqrt(sum(v * v for v in group_norms.values()))
-            stats["group_grad_norms"] = group_norms
-        else:
-            norm = float(torch.nn.utils.clip_grad_norm_(params, 1.0, error_if_nonfinite=True))
-        if not math.isfinite(total_loss):
-            raise FloatingPointError("Nonfinite grouped policy loss")
-        optimizer.step()
+                stats["parity"] = parity_gate(all_new_t, all_old_t, all_greedy_t, all_behavior_greedy)
+
+            mb_clip_frac = (mb_clip_sum / mb_clip_wt) if mb_clip_wt > 0 else 0.0
+            mb_mean_ratio = (mb_ratio_sum / mb_clip_wt) if mb_clip_wt > 0 else 1.0
+            if not math.isfinite(mb_loss):
+                raise FloatingPointError("Nonfinite grouped policy loss")
+
+            has_any_grad = any(p.grad is not None and torch.count_nonzero(p.grad) for p in params)
+            if mb_idx == 0:
+                for name, group in [("Pi", bindings.pi), ("loop", bindings.loop if joint else ())]:
+                    if group and not any(p.grad is not None and torch.count_nonzero(p.grad) for p in group):
+                        raise FloatingPointError(f"No policy gradient reached {name}")
+
+            if clip_groups:
+                group_norms = {}
+                for gname, gparams in clip_groups.items():
+                    active_p = [p for p in gparams if p.requires_grad and p.grad is not None]
+                    group_norms[gname] = (
+                        float(torch.nn.utils.clip_grad_norm_(active_p, 1.0, error_if_nonfinite=True))
+                        if active_p
+                        else 0.0
+                    )
+                mb_norm = math.sqrt(sum(v * v for v in group_norms.values()))
+                last_group_grad_norms = group_norms
+            else:
+                active_p = [p for p in params if p.requires_grad and p.grad is not None]
+                mb_norm = (
+                    float(torch.nn.utils.clip_grad_norm_(active_p, 1.0, error_if_nonfinite=True))
+                    if active_p
+                    else 0.0
+                )
+
+            stepped = False
+            if mb_idx == 0 or has_any_grad:
+                optimizer.step()
+                steps_taken += 1
+                stepped = True
+
+            mb_losses.append(mb_loss)
+            mb_norms.append(mb_norm)
+            per_mini_batch.append(
+                dict(
+                    mini_batch=mb_idx,
+                    group_indices=list(mb_groups),
+                    active_group_indices=list(mb_active),
+                    loss=mb_loss,
+                    grad_norm=mb_norm,
+                    clip_fraction=mb_clip_frac,
+                    mean_ratio=mb_mean_ratio,
+                    stepped=stepped,
+                )
+            )
     except BaseException:
         optimizer.zero_grad(set_to_none=True)
+        if saved_params is not None and steps_taken > 0:
+            with torch.no_grad():
+                for p, old_val in zip(params, saved_params, strict=True):
+                    p.copy_(old_val.to(device=p.device, dtype=p.dtype))
+            optimizer.load_state_dict(saved_opt_state)
+            if hasattr(bindings.model, "_cache_owner"):
+                bindings.model._cache_owner = object()
+            if hasattr(bindings.model, "_zero_versions"):
+                bindings.model._zero_versions.clear()
         raise
 
+    if last_group_grad_norms is not None:
+        stats["group_grad_norms"] = last_group_grad_norms
     clip_fraction = (clip_weighted_sum / clip_weight_total) if clip_weight_total > 0 else 0.0
     mean_kl = (kl_weighted_sum / kl_token_total) if kl_token_total > 0 else 0.0
+    mean_loss = sum(mb_losses) / len(mb_losses)
+    mean_norm = sum(mb_norms) / len(mb_norms)
     stats.update(
-        updated=True,
-        loss=total_loss,
-        gradient_norm=norm,
-        grad_norm=norm,
+        updated=steps_taken > 0,
+        mini_batches_executed=steps_taken,
+        optimizer_steps=steps_taken,
+        loss=mean_loss,
+        gradient_norm=mean_norm,
+        grad_norm=mean_norm,
         clip_fraction=clip_fraction,
         mean_kl=mean_kl,
         mean_prog_loss=(prog_loss_sum / prog_count) if prog_count > 0 else 0.0,
@@ -991,6 +1274,8 @@ def train_rlvr_update(
         turns_replayed=turns_replayed,
         chains_replayed=chains_replayed,
     )
+    if effective_mini_batches > 1:
+        stats["per_mini_batch"] = per_mini_batch
     return stats
 
 

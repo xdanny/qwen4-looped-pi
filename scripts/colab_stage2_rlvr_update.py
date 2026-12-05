@@ -232,6 +232,16 @@ def update(args, path, output):
             provenance.add(evidence)
         groups.append(group)
     rlvr._check_groups(groups, policy, args.arm)
+    batch_group_weights = batch.get("group_weights")
+    if batch_group_weights is not None:
+        if not isinstance(batch_group_weights, list) or len(batch_group_weights) != len(groups):
+            raise rlvr.ParityError("Batch group_weights length does not match groups")
+        batch_group_weights = [float(w) for w in batch_group_weights]
+        if any(not math.isfinite(w) or w <= 0.0 for w in batch_group_weights):
+            raise rlvr.ParityError("Batch group_weights must be finite and positive")
+
+    v42b_shaping = bool(getattr(args, "v42b_shaping", False))
+    mini_batches = int(getattr(args, "mini_batches", 1))
     state_source = None
     if args.optimizer_state is not None and args.optimizer_state.is_file():
         state_source = args.optimizer_state
@@ -240,11 +250,17 @@ def update(args, path, output):
     state = torch.load(state_source, weights_only=True, map_location="cpu") if state_source else None
     resume = state is not None and state["arm"] == args.arm
     resolved_cfg = profile.resolved_config()
+    prev_behavioral = (
+        bool(state["stats"].get("behavioral_shaping", False) or state["stats"].get("v42b_shaping", False))
+        if resume
+        else False
+    )
+    curr_behavioral = bool(args.behavioral_shaping or v42b_shaping)
     if resume and (
         state["cursor"] != batch["start_cursor"]
         or state["stats"]["objective"] != args.objective
         or state["stats"]["efficiency_shaping"] != args.efficiency_shaping
-        or state["stats"].get("behavioral_shaping", False) != args.behavioral_shaping
+        or prev_behavioral != curr_behavioral
     ):
         raise rlvr.ParityError("Resume requires the recorded cursor, objective and reward shaping")
 
@@ -356,6 +372,9 @@ def update(args, path, output):
         objective=args.objective,
         efficiency_shaping=args.efficiency_shaping,
         behavioral_shaping=args.behavioral_shaping,
+        v42b_shaping=v42b_shaping,
+        group_weights=batch_group_weights,
+        mini_batches=mini_batches,
         clip_low=clip_low,
         clip_high=clip_high,
         kl_beta=args.kl_beta,
@@ -381,7 +400,7 @@ def update(args, path, output):
         gradient_norms_after_clip={"pi": clipped_norm(bindings.pi), "loop": clipped_norm(bindings.loop)},
         provenance=sorted(provenance),
         parent_policy=policy,
-        step=step + int(stats["updated"]),
+        step=step + int(stats.get("optimizer_steps", int(stats["updated"]))),
         pi_lr=args.pi_lr,
         loop_lr=args.loop_lr,
         kl_beta=args.kl_beta,
@@ -432,6 +451,17 @@ def main(argv=None):
         "--behavioral-shaping",
         action="store_true",
         help="v4.2-Pi bounded anti-silence / anti-dup progress shaping (out_pen=0.0, [-0.12, +0.08])",
+    )
+    p.add_argument(
+        "--v42b-shaping",
+        action="store_true",
+        help="v4.2b-Pi bounded shaping (prefix-dup bash, edit-then-verify +0.03, solved-only op-eff +0.05, [-0.14, +0.10])",
+    )
+    p.add_argument(
+        "--mini-batches",
+        type=int,
+        default=1,
+        help="Split active groups into N GSPO optimizer steps per block (default 1)",
     )
     p.add_argument("--gspo-clip-low", type=float, default=0.85, help="Lower GSPO sequence ratio clip bound")
     p.add_argument("--gspo-clip-high", type=float, default=1.15, help="Upper GSPO sequence ratio clip bound")

@@ -12,7 +12,7 @@ import shutil
 import sys
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Callable, Sequence
 
@@ -608,6 +608,8 @@ def train_stage1a_v42(
     exact_prev_baseline: bool = False,
     output: str | Path | None = None,
     export_dir: str | Path | None = None,
+    checkpoint_dir: str | Path | None = None,
+    save_every: int = 10,
 ) -> tuple[list[dict], dict]:
     """Open-Channel v4.2-Pi Stage 1A: Zero-LoRA Phase A bridge opening (`T=2/3` mixed)."""
     if steps < 1 or grad_accum < 1 or not ce_paths or not dev_paths:
@@ -827,6 +829,27 @@ def train_stage1a_v42(
                     history=history,
                 ),
             )
+        if checkpoint_dir is not None and (should_eval or (save_every > 0 and (step + 1) % save_every == 0)):
+            cdir = Path(checkpoint_dir) / f"step_{step + 1:04d}"
+            cdir.parent.mkdir(parents=True, exist_ok=True)
+            ctmp = Path(tempfile.mkdtemp(dir=cdir.parent, prefix=f".step_{step + 1:04d}-"))
+            try:
+                saved_cfg = wrapper.loop_config
+                wrapper.loop_config = replace(saved_cfg, pi_enabled=False, num_passes=3, anchor_dropout=0.0)
+                wrapper.save_adapters(ctmp, include_pi=False)
+                wrapper.loop_config = saved_cfg
+                with (ctmp / "stage1_metrics.jsonl").open("w") as sf:
+                    for rec in history:
+                        sf.write(json.dumps(rec, allow_nan=False) + "\n")
+                if should_eval:
+                    (ctmp / "carry_ablation.json").write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")
+                if cdir.exists():
+                    shutil.rmtree(cdir)
+                os.rename(ctmp, cdir)
+                print(f"[S1A-v42 saved] {cdir}", file=sys.stderr, flush=True)
+            finally:
+                if ctmp.exists():
+                    shutil.rmtree(ctmp)
 
     # Restore best held-out bridge checkpoint if an intermediate eval beat the final step.
     if best_bridge_state is not None:
@@ -882,6 +905,8 @@ def train_stage1b_pi_v42(
     kl_topk: int = 64,
     head_chunk: int = 256,
     export_dir: str | Path | None = None,
+    checkpoint_dir: str | Path | None = None,
+    save_every: int = 10,
 ) -> tuple[list[dict], dict]:
     """Open-Channel v4.2-Pi Stage 1B: Concise-plan Pi QSA LoRA warmup (`final_pass_only`)."""
     if steps < 1 or grad_accum < 1 or not ce_paths or not dev_paths:
@@ -1000,6 +1025,25 @@ def train_stage1b_pi_v42(
             flush=True,
         )
         history.append(record)
+        if checkpoint_dir is not None and save_every > 0 and ((step + 1) % save_every == 0 or (step + 1) == steps):
+            cdir = Path(checkpoint_dir) / f"pi_step_{step + 1:04d}"
+            cdir.parent.mkdir(parents=True, exist_ok=True)
+            ctmp = Path(tempfile.mkdtemp(dir=cdir.parent, prefix=f".pi_step_{step + 1:04d}-"))
+            try:
+                saved_cfg = wrapper.loop_config
+                wrapper.loop_config = replace(saved_cfg, pi_enabled=True, num_passes=depth, anchor_dropout=0.0)
+                wrapper.save_adapters(ctmp, unified=True, include_pi=True)
+                wrapper.loop_config = saved_cfg
+                with (ctmp / "stage1_metrics.jsonl").open("w") as sf:
+                    for rec in history:
+                        sf.write(json.dumps(rec, allow_nan=False) + "\n")
+                if cdir.exists():
+                    shutil.rmtree(cdir)
+                os.rename(ctmp, cdir)
+                print(f"[S1B-v42 saved] {cdir}", file=sys.stderr, flush=True)
+            finally:
+                if ctmp.exists():
+                    shutil.rmtree(ctmp)
 
     if not any(r["gradient_norm"] > 0.0 for r in history):
         raise RuntimeError("Stage 1B Pi warmup produced no policy gradient")

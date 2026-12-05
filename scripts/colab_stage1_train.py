@@ -697,6 +697,8 @@ def run(args):
                     min_carry_gain=args.min_carry_gain,
                     min_prog_gain=args.min_prog_gain,
                     enforce_hard_gate=args.hard_gate,
+                    checkpoint_dir=args.checkpoint_dir,
+                    save_every=args.save_every,
                 )
                 carry_1a["held_out_tasks"] = sorted({r["task_id"] for r in dev})
                 write_snapshot(bindings.model, stage / "loop_only_s1", history_1a, carry_1a, False, default_depth=3)
@@ -719,6 +721,8 @@ def run(args):
                     margin_prog=args.margin_prog,
                     kl_topk=args.kl_topk,
                     head_chunk=args.head_chunk,
+                    checkpoint_dir=args.checkpoint_dir,
+                    save_every=args.save_every,
                 )
                 joint_carry = {
                     **carry_1a,
@@ -844,6 +848,8 @@ def main(argv=None):
     p.add_argument("--pi-lam-prog", type=float, default=0.4)
     p.add_argument("--w-plan", type=float, default=1.5)
     p.add_argument("--w-edit", type=float, default=1.5)
+    p.add_argument("--checkpoint-dir", type=Path, default=None, help="Directory for durable intermediate snapshots")
+    p.add_argument("--save-every", type=int, default=10, help="Save durable intermediate snapshot every N steps")
     args = p.parse_args(argv)
     print(json.dumps(run(args), allow_nan=False), flush=True)
 

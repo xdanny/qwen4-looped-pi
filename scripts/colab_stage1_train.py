@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 """Fit the loop on verified Pi demonstrations and optionally warm-start the Pi adapter.
 
-python scripts/colab_stage1_train.py --demos latent_distill_off.jsonl --steps 100 \
-    --train-pi-warmup --out-dir runs/s1-v1
+Supports both legacy `v1` (`--loop-recipe v1`, default) and Open-Channel `v4.2-Pi`
+(`--loop-recipe v4.2`, Stage 1A zero-LoRA gate opening + Stage 1B concise-plan Pi warmup).
+
+Examples:
+  v1:
+    python scripts/colab_stage1_train.py --demos latent_distill_off.jsonl --steps 100 \
+        --train-pi-warmup --out-dir runs/s1-v1
+  v4.2-Pi:
+    python scripts/colab_stage1_train.py --loop-recipe v4.2 --demos data/v42_train.jsonl \
+        --dev-demos data/v42_dev.jsonl --steps 60 --train-pi-warmup --pi-steps 35 \
+        --out-dir runs/s1-v42
 """
 
 from __future__ import annotations
@@ -50,7 +59,7 @@ COLAB_MODEL_DIR = Path("/content/models/Qwen4-35B-A3B-FP8")
 _TRAINER_LOCK = threading.Lock()
 
 
-def toy_configs():
+def toy_configs(recipe: str = "v1", **overrides):
     """Keep the physical visit schedule, all four QSA taps, PLE and the Pi rank."""
     from transformers.models.qwen4_moe.configuration_qwen4_moe import Qwen4MoeTextConfig
 
@@ -94,38 +103,64 @@ def toy_configs():
         },
     )
     text._attn_implementation = "eager"
-    loop = LoopedQwen4Config(
-        hidden_size=32, entry_rank=4, mixer_rank=4, loop_lora_rank=4, loop_lora_alpha=8.0
-    )
+    if str(recipe).lower() in ("v4.2", "v42", "v2", "qwen4_loop_pi_v2"):
+        loop = LoopedQwen4Config.v42(
+            hidden_size=32,
+            entry_rank=4,
+            mixer_rank=4,
+            pi_lora_rank=4,
+            pi_lora_alpha=8.0,
+            **overrides,
+        )
+    else:
+        loop = LoopedQwen4Config(
+            hidden_size=32, entry_rank=4, mixer_rank=4, loop_lora_rank=4, loop_lora_alpha=8.0, **overrides
+        )
     return text, loop
 
 
-def load_model(mode, model_dir, renderer_hash, *, anchor_trimmed=False):
+def load_model(
+    mode,
+    model_dir,
+    renderer_hash,
+    *,
+    anchor_trimmed=False,
+    loop_config: LoopedQwen4Config | None = None,
+    recipe: str = "v1",
+    config_overrides: dict | None = None,
+):
+    overrides = dict(config_overrides or {})
     if mode == "toy":
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeForCausalLM
 
         with torch.random.fork_rng(devices=[]):
             torch.manual_seed(73)
-            text, loop = toy_configs()
+            text, default_loop = toy_configs(recipe=recipe, **overrides)
+            cfg = loop_config if loop_config is not None else default_loop
             base = Qwen4MoeForCausalLM(text)
             if anchor_trimmed:
                 base.model.embed_tokens = None
-                for i in range(loop.core_start):
+                for i in range(cfg.core_start):
                     base.model.layers[i] = None
             return LoopedQwen4MoeWrapper(
-                base, loop, base_model_id=TOY_MODEL, base_revision=TOY_REVISION, renderer_hash=renderer_hash
+                base, cfg, base_model_id=TOY_MODEL, base_revision=TOY_REVISION, renderer_hash=renderer_hash
             )
     if not torch.cuda.is_available():
         raise RuntimeError("qwen4_fp8 requires CUDA. Use --mode toy for a CPU run.")
     if model_dir is None and (COLAB_MODEL_DIR / "model.safetensors.index.json").is_file():
         model_dir = COLAB_MODEL_DIR
+    cfg = loop_config if loop_config is not None else LoopedQwen4Config.for_recipe(recipe, **overrides)
     base = fp8_kernels.load_qwen4_fp8(
-        model_dir or FP8_MODEL, device="cuda", revision=FP8_REVISION, anchor_trimmed=anchor_trimmed
+        model_dir or FP8_MODEL,
+        device="cuda",
+        revision=FP8_REVISION,
+        anchor_trimmed=anchor_trimmed,
+        core_start=cfg.core_start,
     )
     if base.config._commit_hash != FP8_REVISION:
         raise ValueError(f"The FP8 checkpoint must match {FP8_REVISION}")
     return LoopedQwen4MoeWrapper(
-        base, base_model_id=FP8_MODEL, base_revision=FP8_REVISION, renderer_hash=renderer_hash
+        base, cfg, base_model_id=FP8_MODEL, base_revision=FP8_REVISION, renderer_hash=renderer_hash
     )
 
 
@@ -164,7 +199,7 @@ def verified_rows(paths):
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                # The collector filters on reward before writing its five-field record.
+                # The collector filters on reward before writing its record.
                 if row.get("reward", 1) != 1 or row.get("classification") == "transport_error":
                     continue
                 if not row.get("task_id") or not row.get("messages"):
@@ -228,7 +263,54 @@ def retention_examples():
     ]
 
 
-def token_windows(renderer, row, window, *, retention=False, toy=False, max_seq_len=None):
+def _compute_plan_edit_weights(renderer, ids: list[int], eligible: list[bool], w_plan: float, w_edit: float) -> list[float]:
+    """Assign exact per-token Stage 1B CE weights: `w_plan` on visible pre-tool text, `w_edit` on edit/write calls."""
+    weights = [1.0 if flag else 0.0 for flag in eligible]
+    if w_plan == 1.0 and w_edit == 1.0:
+        return weights
+    call_open = getattr(renderer, "call_open", None)
+    n = len(ids)
+    i = 0
+    while i < n:
+        if not eligible[i]:
+            i += 1
+            continue
+        j = i
+        while j < n and eligible[j]:
+            j += 1
+        span_ids = ids[i:j]
+        tc_offset = None
+        if call_open is not None and call_open in span_ids:
+            tc_offset = span_ids.index(call_open)
+        span_text = renderer.decode(span_ids)
+        if tc_offset is None:
+            tc_pos = span_text.find("<tool_call>")
+            if tc_pos >= 0:
+                prefix_text = span_text[:tc_pos]
+                tc_offset = len(renderer.tokenize_segment(prefix_text)) if prefix_text.strip() else 0
+        if tc_offset is not None:
+            if tc_offset > 0 and renderer.decode(span_ids[:tc_offset]).strip():
+                for k in range(i, min(j, i + tc_offset)):
+                    weights[k] = float(w_plan)
+            if "<function=edit>" in span_text or "<function=write>" in span_text:
+                for k in range(min(j, i + tc_offset), j):
+                    weights[k] = float(w_edit)
+        i = j
+    return weights
+
+
+def token_windows(
+    renderer,
+    row,
+    window,
+    *,
+    retention=False,
+    toy=False,
+    max_seq_len=None,
+    include_token_weights=False,
+    w_plan=1.5,
+    w_edit=1.5,
+):
     """Score each eligible token once. Recompute from position zero through each scored window."""
     if window < 1:
         raise ValueError("The score window must be positive")
@@ -245,10 +327,13 @@ def token_windows(renderer, row, window, *, retention=False, toy=False, max_seq_
     )
     eligible = [label != -100 for label in labels]
     if prompt_only:
-        # A KL target has no observed label. This final placeholder selects the distribution
-        # at the last real prompt token and never conditions its own prediction.
         ids.append(min(renderer.end))
         eligible = [False] * (len(ids) - 1) + [True]
+
+    raw_weights = None
+    if include_token_weights and not retention:
+        raw_weights = _compute_plan_edit_weights(renderer, ids, eligible, float(w_plan), float(w_edit))
+
     if toy:
         ids = [2 if i in renderer.end else 3 + i % (TOY_VOCAB - 3) for i in ids]
     if not any(eligible[1:]):
@@ -258,7 +343,6 @@ def token_windows(renderer, row, window, *, retention=False, toy=False, max_seq_
         selected = eligible[start:stop]
         if not any(selected):
             continue
-        # Exclude an unscored suffix, while retaining every causal predecessor.
         end = stop - selected[::-1].index(True)
         if max_seq_len is not None and end > max_seq_len:
             if start >= max_seq_len:
@@ -267,15 +351,45 @@ def token_windows(renderer, row, window, *, retention=False, toy=False, max_seq_
             if not any(eligible[start:end]):
                 break
         mask = [False] * start + eligible[start:end]
-        yield {
+        out = {
             "input_ids": [ids[:end]],
             "assistant_mask": [mask if not retention else [False] * end],
             "retention_mask": [mask if retention else [False] * end],
         }
+        if raw_weights is not None:
+            w_slice = [0.0] * start + raw_weights[start:end]
+            out["ce_weights"] = [w_slice]
+        yield out
 
 
-def stage_bindings(args, *, trimmed):
-    wrapper = load_model(args.mode, args.model_dir, renderer_id(args.mode), anchor_trimmed=trimmed)
+def _resolve_stop_token_ids(renderer, toy: bool) -> tuple[int, ...]:
+    if toy:
+        return (2,)
+    ids: set[int] = set(int(x) for x in renderer.end)
+    call_close = getattr(renderer, "call_close", None)
+    if isinstance(call_close, int) and call_close >= 0:
+        ids.add(call_close)
+    return tuple(sorted(ids))
+
+
+def stage_bindings(args, *, trimmed, loop_config: LoopedQwen4Config | None = None):
+    recipe = getattr(args, "loop_recipe", "v1")
+    overrides = {}
+    if recipe == "v4.2" and loop_config is None:
+        overrides = {
+            "s_hat_mode": getattr(args, "s_hat_mode", "mul_ref_rms"),
+            "pi_pass_mode": getattr(args, "pi_pass_mode", "final_pass_only"),
+            "anchor_dropout": float(getattr(args, "anchor_dropout", 0.12)),
+        }
+    wrapper = load_model(
+        args.mode,
+        args.model_dir,
+        renderer_id(args.mode),
+        anchor_trimmed=trimmed,
+        loop_config=loop_config,
+        recipe=recipe,
+        config_overrides=overrides,
+    )
     kernel = hashlib.sha256(Path(fp8_kernels.__file__).read_bytes()).hexdigest()
     bindings = sft.bind_stage1(
         wrapper,
@@ -283,7 +397,6 @@ def stage_bindings(args, *, trimmed):
         kernel_revision=f"{kernel}/{torch.__version__}/{transformers.__version__}/prefill-{args.window}",
     )
     if args.mode == "toy":
-        # The anchor format is BF16. The CPU fixture's physical decoder is FP32.
         forward = bindings.loop_hidden
         bindings.loop_hidden = lambda anchor, batch, depth, suppressed: forward(
             anchor.float(), batch, depth, suppressed
@@ -325,8 +438,6 @@ def document_teacher(bindings, window):
         finally:
             handle.remove()
         seen = end
-        # The anchor writer accepts a CPU workspace. Only the normalized teacher states
-        # go back to the head's device for selecting this window's KL targets.
         return torch.cat(workspaces, dim=1), torch.cat(states, dim=1).to(ids.device)
 
     return replace(bindings, stock=stock)
@@ -343,6 +454,9 @@ def make_anchors(args, directory, streams):
         tokenizer_dir = directory_with_weights
     renderer = load_renderer(tokenizer_dir)
     teacher = stage_bindings(args, trimmed=False)
+    include_w = getattr(args, "loop_recipe", "v1") == "v4.2"
+    w_plan = float(getattr(args, "w_plan", 1.5))
+    w_edit = float(getattr(args, "w_edit", 1.5))
     paths = []
     for rows, retention in streams:
         stream_paths = []
@@ -354,12 +468,15 @@ def make_anchors(args, directory, streams):
                 retention=retention,
                 toy=args.mode == "toy",
                 max_seq_len=getattr(args, "max_seq_len", None),
+                include_token_weights=include_w,
+                w_plan=w_plan,
+                w_edit=w_edit,
             )
             stream_paths.extend(
                 sft.produce_prelude_anchors(document_teacher(teacher, args.window), batches, directory)
             )
         paths.append(stream_paths)
-    return paths
+    return paths, renderer
 
 
 def release_memory(cuda):
@@ -386,7 +503,7 @@ def alias_weights(source, alias):
     try:
         os.link(source, alias)
     except OSError:
-        shutil.copyfile(source, alias)  # Drive mounts can lack hard-link support.
+        shutil.copyfile(source, alias)
 
 
 def carry_result(report):
@@ -399,8 +516,6 @@ def fit_loop(bindings, ce, retention, dev, steps):
     reports = []
     target = bindings
 
-    # The upstream single-process trainer calls this function after the warm optimizer
-    # step, immediately before unlocking LoRA. Reuse that evaluation on the paid GPU.
     with _TRAINER_LOCK:
         diagnose = sft.carry_diagnostic
 
@@ -496,13 +611,14 @@ def warm_pi(bindings, paths, count, previous_steps):
     return history
 
 
-def write_snapshot(model, directory, history, carry, pi_enabled):
-    model.loop_config = replace(model.loop_config, pi_enabled=pi_enabled, num_passes=2)
+def write_snapshot(model, directory, history, carry, pi_enabled, *, default_depth=None):
+    depth = default_depth if default_depth is not None else (3 if model.loop_config.is_v2 else 2)
+    model.loop_config = replace(model.loop_config, pi_enabled=pi_enabled, num_passes=depth, anchor_dropout=0.0)
     if pi_enabled:
-        model.save_adapters(directory, unified=True)
+        model.save_adapters(directory, unified=True, include_pi=True)
         canonical = directory / "adapter.safetensors"
     else:
-        model.save_adapters(directory)
+        model.save_adapters(directory, include_pi=not model.loop_config.is_v2)
         canonical = directory / "loop_adapter.safetensors"
     alias_weights(canonical, directory / "adapter_model.safetensors")
     with (directory / "stage1_metrics.jsonl").open("w") as stream:
@@ -512,8 +628,12 @@ def write_snapshot(model, directory, history, carry, pi_enabled):
 
 
 def run(args):
-    if args.steps < 2 or args.window < 1 or (args.pi_steps is not None and args.pi_steps < 1):
+    recipe = getattr(args, "loop_recipe", "v1")
+    if args.steps < 1 or args.window < 1 or (args.pi_steps is not None and args.pi_steps < 1):
+        raise ValueError("Use positive step, window, and Pi step counts")
+    if recipe == "v1" and args.steps < 2:
         raise ValueError("Use at least two loop steps and positive window and Pi step counts")
+
     train, dev = split_rows(verified_rows([args.demos, *args.off_wins]), args.dev_demos)
     if args.protocol or args.mode == "qwen4_fp8":
         protocol = args.protocol or ROOT / "configs/eval_protocol.json"
@@ -529,18 +649,105 @@ def run(args):
         raise ValueError("A held-out task also appears in the retention stream")
     if args.mode == "toy":
         torch.set_num_threads(1)
+
     with publish_directory(args.out_dir) as stage, tempfile.TemporaryDirectory() as scratch:
-        ce, kl, held = make_anchors(
+        (ce, kl, held), renderer = make_anchors(
             args, args.anchor_dir or scratch, [(train, False), (retention, True), (dev, False)]
         )
         cuda = args.mode == "qwen4_fp8"
         release_memory(cuda)
         torch.manual_seed(args.seed)
         random.Random(args.seed).shuffle(ce)
-        bindings = stage_bindings(args, trimmed=True)
+
+        init_cfg = None
+        if getattr(args, "init_snapshot", None) is not None:
+            init_cfg = ProfileManifest.from_json(args.init_snapshot / "profile.json").resolved_config()
+        bindings = stage_bindings(args, trimmed=True, loop_config=init_cfg)
+        if getattr(args, "init_snapshot", None) is not None:
+            load_snapshot(bindings.model, args.init_snapshot)
+
+        if recipe == "v4.2":
+            stop_ids = _resolve_stop_token_ids(renderer, args.mode == "toy")
+            phase = getattr(args, "stage1_phase", "both")
+            history_1a: list[dict] = []
+            carry_1a: dict = {}
+            if phase in ("both", "1a"):
+                history_1a, carry_1a = sft.train_stage1a_v42(
+                    bindings,
+                    ce,
+                    kl,
+                    held,
+                    steps=args.steps,
+                    grad_accum=args.grad_accum,
+                    base_lr=args.base_lr,
+                    g_state_mult=args.g_state_mult,
+                    anchor_dropout=args.anchor_dropout,
+                    lam_margin=args.lam_margin,
+                    margin_carry=args.margin_carry,
+                    lam_prog=args.lam_prog,
+                    margin_prog=args.margin_prog,
+                    lam_kl=args.lam_kl,
+                    lam_stop=args.lam_stop,
+                    stop_token_ids=stop_ids,
+                    kl_topk=args.kl_topk,
+                    head_chunk=args.head_chunk,
+                    t3_prob=args.t3_prob,
+                    eval_every=args.eval_every,
+                    min_g_state=args.min_g_state,
+                    min_carry_gain=args.min_carry_gain,
+                    min_prog_gain=args.min_prog_gain,
+                    enforce_hard_gate=args.hard_gate,
+                )
+                carry_1a["held_out_tasks"] = sorted({r["task_id"] for r in dev})
+                write_snapshot(bindings.model, stage / "loop_only_s1", history_1a, carry_1a, False, default_depth=3)
+
+            pi_history: list[dict] = []
+            carry_1b: dict = {}
+            if args.train_pi_warmup or phase == "1b":
+                pi_steps = args.pi_steps or min(35, max(1, len(ce)))
+                pi_history, carry_1b = sft.train_stage1b_pi_v42(
+                    bindings,
+                    ce,
+                    held,
+                    steps=pi_steps,
+                    grad_accum=args.pi_grad_accum,
+                    pi_lr=args.pi_lr,
+                    bridge_lr=args.pi_bridge_lr,
+                    depth=3,
+                    lam_kl=args.pi_lam_kl,
+                    lam_prog=args.pi_lam_prog,
+                    margin_prog=args.margin_prog,
+                    kl_topk=args.kl_topk,
+                    head_chunk=args.head_chunk,
+                )
+                joint_carry = {
+                    **carry_1a,
+                    **carry_1b,
+                    "held_out_tasks": sorted({r["task_id"] for r in dev}),
+                }
+                write_snapshot(
+                    bindings.model,
+                    stage / "joint_s1_warmup",
+                    history_1a + pi_history,
+                    joint_carry,
+                    True,
+                    default_depth=3,
+                )
+            return {
+                "out_dir": str(args.out_dir),
+                "loop_recipe": "v4.2",
+                "steps": len(history_1a),
+                "pi_steps": len(pi_history),
+                "ce_windows": len(ce),
+                "kl_windows": len(kl),
+                "dev_windows": len(held),
+                "carry": carry_1b.get("final", carry_1a.get("final", {})),
+            }
+
+        # Legacy v1 Stage 1 path (100% preserved).
         history, carry = fit_loop(bindings, ce, kl, held, args.steps)
         carry["held_out_tasks"] = sorted({r["task_id"] for r in dev})
-        write_snapshot(bindings.model, stage / "loop_only_s1", history, carry, False)
+        write_snapshot(bindings.model, stage / "loop_only_s1", history, carry, False, default_depth=2)
         pi_history = []
         if args.train_pi_warmup:
             joint = with_pi(bindings)
@@ -552,6 +759,7 @@ def run(args):
                 history + pi_history,
                 {**carry, "loop_final": carry["final"], "final": joint_report},
                 True,
+                default_depth=2,
             )
     return {
         "out_dir": str(args.out_dir),
@@ -567,6 +775,9 @@ def run(args):
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--mode", choices=("toy", "qwen4_fp8"), default="qwen4_fp8")
+    p.add_argument("--loop-recipe", choices=("v1", "v4.2"), default="v1")
+    p.add_argument("--stage1-phase", choices=("both", "1a", "1b"), default="both")
+    p.add_argument("--init-snapshot", type=Path, default=None, help="Optional snapshot to resume/warm-start Stage 1B")
     p.add_argument(
         "--demos", "--sft-jsonl", required=True, type=Path, help="Collector's latent_distill_off.jsonl"
     )
@@ -600,11 +811,39 @@ def main(argv=None):
         help="Optional cap on full conditioning length per window (prevents long-trajectory OOM on 80 GiB GPUs).",
     )
     p.add_argument(
-        "--steps", type=int, default=100, help="Use a multiple of 20 for exact substage and KL proportions"
+        "--steps", type=int, default=100, help="Loop steps (v1: 100; v4.2 Stage 1A: 60)"
     )
     p.add_argument("--train-pi-warmup", action="store_true")
-    p.add_argument("--pi-steps", type=int, help="Pi-only CE steps. Defaults to one pass over the CE windows.")
+    p.add_argument("--pi-steps", type=int, help="Pi-only CE steps (v4.2 Stage 1B: 35).")
     p.add_argument("--seed", type=int, default=73)
+    # Open-Channel v4.2-Pi Stage 1A / 1B hyperparameters
+    p.add_argument("--grad-accum", type=int, default=4)
+    p.add_argument("--base-lr", type=float, default=1.5e-4)
+    p.add_argument("--g-state-mult", type=float, default=16.0)
+    p.add_argument("--anchor-dropout", type=float, default=0.12)
+    p.add_argument("--lam-margin", type=float, default=0.6)
+    p.add_argument("--margin-carry", type=float, default=0.005)
+    p.add_argument("--lam-prog", type=float, default=0.6)
+    p.add_argument("--margin-prog", type=float, default=0.003)
+    p.add_argument("--lam-kl", type=float, default=0.12)
+    p.add_argument("--lam-stop", type=float, default=0.15)
+    p.add_argument("--kl-topk", type=int, default=64)
+    p.add_argument("--head-chunk", type=int, default=256)
+    p.add_argument("--t3-prob", type=float, default=0.75)
+    p.add_argument("--eval-every", type=int, default=20)
+    p.add_argument("--min-g-state", type=float, default=0.030)
+    p.add_argument("--min-carry-gain", type=float, default=0.006)
+    p.add_argument("--min-prog-gain", type=float, default=0.001)
+    p.add_argument("--hard-gate", action="store_true", help="Abort Stage 1A if Hard Gate 1A fails")
+    p.add_argument("--s-hat-mode", choices=("mul_ref_rms", "rms_match"), default="mul_ref_rms")
+    p.add_argument("--pi-pass-mode", choices=("final_pass_only", "all_passes"), default="final_pass_only")
+    p.add_argument("--pi-lr", type=float, default=1.2e-4)
+    p.add_argument("--pi-grad-accum", type=int, default=2)
+    p.add_argument("--pi-bridge-lr", type=float, default=0.0)
+    p.add_argument("--pi-lam-kl", type=float, default=0.10)
+    p.add_argument("--pi-lam-prog", type=float, default=0.4)
+    p.add_argument("--w-plan", type=float, default=1.5)
+    p.add_argument("--w-edit", type=float, default=1.5)
     args = p.parse_args(argv)
     print(json.dumps(run(args), allow_nan=False), flush=True)
 

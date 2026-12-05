@@ -81,15 +81,87 @@ class HCCrossPassMixer(nn.Module):
         return (x + mx.sigmoid(zx @ w["C"].T)[..., None] * update).flatten(-2).astype(current.dtype)
 
 
+class TitusEntry(nn.Module):
+    def __init__(self, weights, meta):
+        super().__init__()
+        self.w = weights
+        self.match_state = meta["s_hat_mode"] == "rms_match"
+        self.match_delta = meta["delta_rms_match"]
+
+    def __call__(self, anchor, previous):
+        return self._compute(anchor, previous, self.w, self.match_state, self.match_delta)
+
+    @staticmethod
+    @partial(mx.compile, shapeless=True)
+    def _compute(anchor, previous, w, match_state, match_delta):
+        a = mx.unflatten(anchor, -1, (4, -1)).astype(mx.float32)
+        s = mx.unflatten(previous, -1, (4, -1)).astype(mx.float32)
+        na, ns = (a / _rms(a)) * (1 + w["norm_a"]), (s / _rms(s)) * (1 + w["norm_s"])
+        state = _match(ns, a) if match_state else ns * _rms(a)
+        u = mx.concatenate((ns.flatten(-2), na.flatten(-2)), axis=-1)
+        delta = mx.unflatten((u @ w["A"].T) @ w["B"].T, -1, (4, -1))
+        if match_delta:
+            delta = _match(delta, a)
+        return (a + w["g_state"] * (state - a) + w["g_mix"] * delta).flatten(-2).astype(anchor.dtype)
+
+
+class TitusMixer(nn.Module):
+    def __init__(self, weights, meta):
+        super().__init__()
+        self.w = weights
+        self.match_delta = meta["delta_rms_match"]
+
+    def __call__(self, current, previous):
+        return self._compute(current, previous, self.w, self.match_delta)
+
+    @staticmethod
+    @partial(mx.compile, shapeless=True)
+    def _compute(current, previous, w, match_delta):
+        x = mx.unflatten(current, -1, (4, -1)).astype(mx.float32)
+        m = mx.unflatten(previous, -1, (4, -1)).astype(mx.float32)
+        nm = ((m / _rms(m)) * (1 + w["norm"])).flatten(-2)
+        delta = mx.unflatten((nm @ w["A"].T) @ w["B"].T, -1, (4, -1))
+        if match_delta:
+            delta = _match(delta, x)
+        return (x + w["delta_kappa"] * x + w["gamma"] * delta).flatten(-2).astype(current.dtype)
+
+
 @partial(mx.compile, shapeless=True)
-def loop_cd_hidden(final, reference, omega, rms_match):
+def loop_cd_hidden(final, reference, omega, rms_match, rms_mode="per_stream", outlier_thresh=0.0, token_mask=None):
     if omega == 0:
         return final
     x = mx.unflatten(final, -1, (4, -1)).astype(mx.float32)
     z = x + omega * (x - mx.unflatten(reference, -1, (4, -1)).astype(mx.float32))
-    if rms_match:
-        z = _match(z, x)
+    if outlier_thresh:
+        axes = -1 if rms_mode == "per_stream" else (-2, -1)
+        sigma = mx.sqrt(mx.square(x).mean(axes, keepdims=True) + 1e-6)
+        clean = mx.abs(x) <= outlier_thresh * sigma
+        if rms_match:
+            count = mx.maximum(clean.sum(axes, keepdims=True), 1)
+            def clean_rms(values):
+                return mx.sqrt(mx.square(values * clean).sum(axes, keepdims=True) / count + 1e-6)
+            z = z * (clean_rms(x) / clean_rms(z))
+        z = mx.where(clean, z, x)
+    elif rms_match:
+        if rms_mode == "per_stream":
+            z = _match(z, x)
+        else:
+            z = mx.unflatten(_match(z.flatten(-2), x.flatten(-2)), -1, (4, -1))
+    if token_mask is not None:
+        z = mx.where(token_mask[..., None, None], z, x)
     return z.flatten(-2).astype(final.dtype)
+
+
+def tool_span_mask(ids, cache, delimiters):
+    # The extra GDN cache slot is snapshotted/restored at the exact same prefix boundary as the trunk.
+    offset = mx.arange(1, ids.shape[1] + 1)
+    opened = mx.cummax(mx.where(ids == delimiters[0], offset, 0), axis=1)
+    closed = mx.cummax(mx.where(ids == delimiters[1], offset, 0), axis=1)
+    prior = cache[-1] if cache is not None else None
+    mask = mx.where(opened == closed, mx.ones_like(ids, dtype=mx.bool_) if prior is None else prior, closed > opened)
+    if cache is not None:
+        cache[-1] = mask[:, -1:]
+    return mask
 
 
 def visit_layer(layer, factors):
@@ -115,11 +187,16 @@ def visit_layer(layer, factors):
 
 
 class LoopedQwen4MLX(nn.Module):
-    def __init__(self, base, meta, weights, *, fuse_projections=False):
+    def __init__(self, base, meta, weights, *, fuse_projections=False, tool_delimiters=(248058, 248059)):
         super().__init__()
         self.base = base
         self.meta = meta
         self.T = meta["T"]
+        self.tool_delimiters = tool_delimiters
+        self.guarded = meta.get("loop_cd_guard_tool_calls", False) and self.T > 1
+        self.anchor_only = meta.get("anchor_only", False)
+        self.tap_source = meta.get("mixer_source", "layer_tap") == "layer_tap"
+        self.mixer_layers = tuple(meta.get("mixer_layers", TAPS))
         self.order = ([(i, 1) for i in range(12)] +
                       [(i, p) for p in range(1, self.T + 1) for i in range(12, 28)] +
                       [(i, self.T) for i in range(28, 40)])
@@ -136,16 +213,23 @@ class LoopedQwen4MLX(nn.Module):
         self.entries, self.mixers = {}, {}
         bridges = {k: v.astype(mx.float32) for k, v in weights.items() if not k.startswith("visits.")}
         for p in range(2, self.T + 1):
-            for name in ("entry", *(f"mixers.{i}" for i in TAPS)):
+            if self.anchor_only:
+                continue
+            for name in ("entry", *(f"mixers.{i}" for i in self.mixer_layers)):
                 fields = dict(_under(bridges, name))
                 fields.update(_under(bridges, f"pass.{p}.{name}"))
                 if name == "entry":
-                    self.entries[str(p)] = HCWorkspaceEntry(fields, meta["carry_suppressed"])
+                    self.entries[str(p)] = (TitusEntry(fields, meta) if meta.get("bridge_recipe") == "titus"
+                                            else HCWorkspaceEntry(fields, meta["carry_suppressed"]))
                 else:
-                    self.mixers[f"{p}_{name.split('.')[-1]}"] = HCCrossPassMixer(fields, meta["carry_suppressed"])
+                    mixer = (TitusMixer(fields, meta) if meta.get("bridge_recipe") == "titus"
+                             else HCCrossPassMixer(fields, meta["carry_suppressed"]))
+                    self.mixers[f"{p}_{name.split('.')[-1]}"] = mixer
 
     def make_cache(self):
         banks = [self.base.make_cache() for _ in range(self.T)]
+        if self.guarded:
+            banks[0][0].cache.append(None)
         return [banks[p - 1 if 12 <= i < 28 else 0][i] for i, p in self.order]
 
     def __call__(self, inputs, cache=None, input_embeddings=None):
@@ -155,6 +239,7 @@ class LoopedQwen4MLX(nn.Module):
             cache = [None] * len(self.order)
         if len(cache) != len(self.order):
             raise ValueError(f"T={self.T} needs {len(self.order)} independent layer caches")
+        token_mask = tool_span_mask(inputs, cache[0], self.tool_delimiters) if self.guarded else None
         qsa = cache[base.first_attention]
         mask = create_attention_mask(h, cache=None if qsa is None else qsa[0])
         conv = create_ssm_mask(h, cache=cache[base.first_linear])
@@ -171,15 +256,17 @@ class LoopedQwen4MLX(nn.Module):
                         if p == 2:
                             first = h
                         previous, taps = taps, {}
-                        h = self.entries[str(p)](anchor, h)
-                elif i in TAPS:
-                    if p < self.T:
+                        h = anchor if self.anchor_only else self.entries[str(p)](anchor, h)
+                elif i in self.mixer_layers and not self.anchor_only:
+                    if self.tap_source and p < self.T:
                         taps[i] = h
                     if p > 1:
-                        h = self.mixers[f"{p}_{i}"](h, previous[i])
+                        h = self.mixers[f"{p}_{i}"](h, previous[i] if self.tap_source else previous_exit)
                 elif i == 28:
                     ref = first if self.meta["loop_cd_ref"] == "first" else previous_exit
-                    h = loop_cd_hidden(h, ref, self.meta["loop_cd_omega"], self.meta["loop_cd_rms_match"])
+                    h = loop_cd_hidden(h, ref, self.meta["loop_cd_omega"], self.meta["loop_cd_rms_match"],
+                                       self.meta.get("loop_cd_rms_mode", "per_stream"),
+                                       self.meta.get("loop_cd_outlier_thresh", 0.0), token_mask)
             h = self.layers[v](h, mask=mask, conv_mask=conv, cache=cache[v], ids=inputs)
         return self.base.lm_head(base.hyper_connection_mixer(h))
 
@@ -386,7 +473,7 @@ def load_base(model, engram="mmap"):
     return base
 
 
-def load_model(model, sidecar, engram="mmap", *, fuse_projections=True):
+def load_model(model, sidecar, engram="mmap", *, fuse_projections=True, tool_delimiters=(248058, 248059)):
     directory = os.open(sidecar, os.O_RDONLY)
     try:
         fcntl.flock(directory, fcntl.LOCK_SH)
@@ -400,9 +487,11 @@ def load_model(model, sidecar, engram="mmap", *, fuse_projections=True):
     finally:
         os.close(directory)
     base = load_base(model, engram)
-    if meta["T"] == 1 and not meta["pi_enabled"]:
+    if "hidden_size" in meta and (base.args.text.hidden_size, base.args.text.hc_count) != (meta["hidden_size"], meta["hc_count"]):
+        raise ValueError("MLX sidecar workspace differs from the selected backbone")
+    if meta["T"] == 1 and not meta["pi_enabled"] and not meta.get("control_t1", False):
         return base
-    model = LoopedQwen4MLX(base, meta, weights, fuse_projections=fuse_projections)
+    model = LoopedQwen4MLX(base, meta, weights, fuse_projections=fuse_projections, tool_delimiters=tool_delimiters)
     del weights
     mx.clear_cache()
     return model

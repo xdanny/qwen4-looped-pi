@@ -169,10 +169,10 @@ def test_exported_profile_against_unfolded_torch(tmp_path, raw, T, pi, omega, dt
         assert np.max(np.abs((guided * scale).reshape(2, 3, 16) - target.numpy())) < tolerance
 
 
-def test_pi_only_cli_loads_canonical_split_and_unified_files(tmp_path):
+def test_pi_only_cli_loads_canonical_split_and_unified_files(tmp_path, monkeypatch):
     shapes = expected_shapes()
     pi = {k: torch.full(shape, 0.125, dtype=torch.bfloat16) for k, shape in shapes.items() if k.startswith("pi.")}
-    save_file(pi, tmp_path / "pi_adapter.safetensors")
+    save_file(pi, tmp_path / "pi_adapter.safetensors", metadata={"schema_version": "qwen4_loop_pi_v1"})
     meta = dict(schema_version="qwen4_loop_pi_v1", num_passes=2, pi_enabled=True,
                 adapter_sha256="a" * 64, pi_sha256=digest(tmp_path / "pi_adapter.safetensors"))
     profile = tmp_path / "profile.json"
@@ -194,6 +194,9 @@ def test_pi_only_cli_loads_canonical_split_and_unified_files(tmp_path):
     meta["adapter_sha256"] = meta["pi_sha256"]
     profile.write_text(json.dumps(meta))
     export_cli(["--profile", str(profile), "--pi-only", "--out-dir", str(out)])
+    assert sidecar_metadata(out)["source_sha256"]["adapter"] == meta["pi_sha256"]
+    monkeypatch.delenv("QWEN4_LOOP_PROFILE", raising=False)
+    export_cli(["--checkpoint", str(tmp_path / "adapter.safetensors"), "--pi-only", "--out-dir", str(out)])
     assert sidecar_metadata(out)["source_sha256"]["adapter"] == meta["pi_sha256"]
     meta["pi_sha256"] = meta["adapter_sha256"] = "0" * 64
     profile.write_text(json.dumps(meta))
@@ -354,6 +357,7 @@ def test_installed_pi_agent_completes_tool_round_trip(tmp_path, tokenizer, use_m
         assert requests[1][:boundary] == requests[0][:boundary]
         if use_mlx_cache:
             assert cache_hits == [0, boundary]
+            print(f"Installed Pi tool round trip reused {boundary}/{len(requests[1])} prompt tokens")
     finally:
         server.shutdown()
         server.server_close()
@@ -950,3 +954,207 @@ def test_unsloth_dynamic_loop_pi_and_exact_turn_cache(unsloth_checkpoint, tmp_pa
         np.testing.assert_allclose(np.asarray(group(mx_x)[0].astype(mx.float32)), expected, rtol=1e-2, atol=5e-3)
 
     assert_exact_turn_reuse(loop, monkeypatch)
+
+
+@pytest.mark.parametrize("s_hat", ["rms_match", "mul_ref_rms"])
+@pytest.mark.parametrize("matched", [False, True])
+def test_native_v2_fp32_export_matches_unfolded_torch(tmp_path, monkeypatch, s_hat, matched):
+    mx = pytest.importorskip("mlx.core")
+    from dataclasses import replace
+    from mlx_qwen4_loop.looped_qwen4_mlx import TitusEntry, TitusMixer
+    from test_vllm_plugin_logic import dense_titus, tiny_v2
+
+    policy, raw = tiny_v2(monkeypatch, pi=False, s_hat_mode=s_hat, delta_rms_match=matched)
+    x = torch.linspace(-1.3, .97, 64).reshape(4, 16) * torch.tensor([.1, 1., 3., 7.]).repeat_interleave(4)
+    previous = x.flip((0,1)) + .77
+    x[0, :4] *= 1e-7
+    maximum = 0.0
+    for T in (2, 3):
+        fixed = replace(policy, num_passes=T)
+        export_bundle(raw, fixed, tmp_path, {}, dtype=torch.float32, strip_zero_loras=True)
+        meta = sidecar_metadata(tmp_path)
+        assert meta["format"] == "qwen4_loop_pi_mlx_v2" and meta["present_sites"] == []
+        stored = mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
+        for p in range(2, T + 1):
+            for name in ("entry", *(f"mixers.{i}" for i in TAPS)):
+                fields = {k[len(prefix):]: tensor for prefix in (name + ".", f"pass.{p}.{name}.")
+                          for k, tensor in stored.items() if k.startswith(prefix)}
+                module = (TitusEntry if name == "entry" else TitusMixer)(fields, meta)
+                actual = np.asarray(module(mx.array(x.numpy()), mx.array(previous.numpy())))
+                expected = dense_titus(raw, name, x, previous, fixed, p).numpy()
+                maximum = max(maximum, float(np.abs(actual - expected).max()))
+                np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=1e-5)
+    print(f"MLX bridge max_abs={maximum:.9g}")
+
+
+@pytest.mark.parametrize("mode", ["per_stream", "global"])
+@pytest.mark.parametrize("matched,threshold", [(True, 8.), (True, 0.), (False, 8.), (False, 0.)])
+def test_v2_cd_axes_outliers_and_tool_scope(mode, matched, threshold):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_qwen4_loop.looped_qwen4_mlx import loop_cd_hidden as mlx_cd
+    from vllm_qwen4_loop.layers import loop_cd_hidden as torch_cd
+    from test_vllm_plugin_logic import NoHostScalars
+    rng = torch.Generator().manual_seed(4103)
+    x = torch.randn(4, 4, 128, generator=rng) * torch.tensor([.125, 1., 4., 8.])[None, :, None]
+    x[:, 0, 0] = 900
+    ref = x.flip([1]) * .72
+    mask = torch.tensor([True, False, False, True])
+    flat, other = x.flatten(-2), ref.flatten(-2)
+    axes = (-1,) if mode == "per_stream" else (-2, -1)
+    sigma = (x.square().mean(dim=axes, keepdim=True) + 1e-6).sqrt()
+    clean = x.abs() <= threshold * sigma if threshold else torch.ones_like(x, dtype=torch.bool)
+    z = x + .2 * (x - ref)
+    if matched:
+        count = clean.sum(dim=axes, keepdim=True).clamp_min(1)
+        def ref_rms(v):
+            return ((v * clean).square().sum(dim=axes, keepdim=True) / count + 1e-6).sqrt()
+        z = z * (ref_rms(x) / ref_rms(z))
+    expected = torch.where(clean & mask[:, None, None], z, x).flatten(-2)
+    with NoHostScalars():
+        actual = torch_cd(flat, other, torch.tensor(.2), matched, rms_mode=mode, outlier_thresh=threshold,
+                          token_mask=mask)
+    np_mx = np.asarray(mlx_cd(mx.array(flat.numpy()), mx.array(other.numpy()), .2, matched, mode,
+                              threshold, mx.array(mask.numpy())))
+    torch.testing.assert_close(actual, expected)
+    np.testing.assert_allclose(np_mx, expected.numpy(), rtol=2e-5, atol=1e-5)
+    assert np.array_equal(np_mx[1:3], flat.numpy()[1:3])
+    print(f"{mode=} {matched=} {threshold=} MLX CD max_abs={np.abs(np_mx - expected.numpy()).max():.9g}")
+
+
+def test_compact_v2_prunes_constituents_after_cast_and_authenticates_coverage(tmp_path, monkeypatch):
+    from test_vllm_plugin_logic import tiny_v2
+    from mlx_qwen4_loop import FORMAT_V2, POLICY_FIELDS_V2
+    policy, raw = tiny_v2(monkeypatch, loop_lora_rank=2, coda_lora_layers=4, coda_lora_rank=2)
+    for k in raw:
+        if k.endswith((".lora_b", ".B")):
+            raw[k].zero_()
+    # This loop half vanishes in float16, its Pi half and the Coda update survive.
+    raw["loop.layers.15.self_attn.q_proj.lora_b"].fill_(1e-11)
+    raw["pi.lora.15.q_proj.B"].fill_(.03125)
+    raw["pi.lora.31.v_proj.B"].fill_(.125)
+    export_bundle(raw, policy, tmp_path, {}, dtype=torch.float16, strip_zero_loras=True)
+    meta = sidecar_metadata(tmp_path)
+    assert meta["present_sites"] == [dict(visit=47, site="self_attn.q_proj", ranks={"pi": 2}),
+                                     dict(visit=63, site="self_attn.v_proj", ranks={"pi": 2})]
+    path = tmp_path / "loop_adapter_mlx.safetensors"
+    w = load_file(path)
+    assert w["pass.3.entry.g_state"].dtype == w["entry.norm_s"].dtype == torch.float32
+    assert w["entry.A"].dtype == w["visits.47.self_attn.q_proj.B"].dtype == torch.float16
+    assert torch.equal(w["visits.47.self_attn.q_proj.B"], (raw["pi.lora.15.q_proj.B"] * 2).half())
+    (tmp_path / "loop_adapter_mlx.json").write_text(json.dumps({**meta, "pi_pass_mode": "all_passes"}))
+    with pytest.raises(ValueError, match="different policies"):
+        sidecar_metadata(tmp_path)
+    def write(meta, w):
+        header = json.dumps({k: meta[k] for k in POLICY_FIELDS_V2})
+        save_file(w, path, metadata={"format": FORMAT_V2, "policy": header})
+        (tmp_path / "loop_adapter_mlx.json").write_text(json.dumps(meta | {"sha256": digest(path)}))
+    write(meta | {"strip_zero_loras": False}, w)
+    with pytest.raises(ValueError, match="coverage"):
+        sidecar_metadata(tmp_path)
+    write(meta | {"present_sites": meta["present_sites"] * 2}, w)
+    with pytest.raises(ValueError, match="coverage"):
+        sidecar_metadata(tmp_path)
+    del w["visits.47.self_attn.q_proj.A"]
+    write(meta, w)
+    with pytest.raises(ValueError, match="visits.47"):
+        sidecar_metadata(tmp_path)
+
+
+def test_v2_rejects_missized_pi_projection_before_loading_backbone(tmp_path):
+    from mlx_qwen4_loop import FORMAT_V2, POLICY_FIELDS_V2
+    from vllm_qwen4_loop import SCHEMA_V2
+    p = Policy(1, True, schema_version=SCHEMA_V2, pi_lora_rank=2, pi_qsa_layers=(31,))
+    raw = {k: torch.ones(shape) for k, shape in expected_shapes(p).items() if k.startswith("pi.")}
+    meta = export_bundle(raw, p, tmp_path, {})
+    assert sidecar_metadata(tmp_path)["T"] == 1
+    path = tmp_path / "loop_adapter_mlx.safetensors"
+    w = load_file(path)
+    key = "visits.31.self_attn.k_proj.B"
+    w[key] = w[key][:-1].contiguous()
+    header = json.dumps({k: meta[k] for k in POLICY_FIELDS_V2})
+    save_file(w, path, metadata={"format": FORMAT_V2, "policy": header})
+    (tmp_path / "loop_adapter_mlx.json").write_text(json.dumps(meta | {"sha256": digest(path)}))
+    with pytest.raises(ValueError, match=key):
+        sidecar_metadata(tmp_path)
+
+
+def test_published_step40_fp32_native_bridges(tmp_path):
+    root = os.environ.get("QWEN4_TITUS_REFERENCE")
+    if not root:
+        pytest.skip("Set QWEN4_TITUS_REFERENCE to the pinned step-40 checkpoint")
+    mx = pytest.importorskip("mlx.core")
+    from dataclasses import replace
+    from mlx_qwen4_loop import looped_qwen4_mlx as runtime
+    from test_vllm_plugin_logic import NoHostScalars, dense_titus
+    from vllm_qwen4_loop import SCHEMA_V2, layers as plugin
+    path = Path(root) / "ckpt_best.safetensors"
+    assert digest(path) == "ba5ee7d8219bcbca4ae50aa15405a8ff9cdf52abfd52511e089ec7565721e20f"
+    raw = {"loop." + k: v for k, v in load_file(path).items()}
+    policy = Policy(3, False, schema_version=SCHEMA_V2, max_extra_passes=7, s_hat_mode="rms_match",
+                    loop_lora_rank=16, gate_lora_rank=16, coda_lora_layers=8, coda_lora_rank=16)
+    rng = torch.Generator().manual_seed(4103)
+    x = torch.randn(4, 8192, generator=rng)
+    m = torch.randn(4, 8192, generator=rng)
+    maximum_torch, maximum_mlx = 0., 0.
+    for T in (2, 3):
+        fixed = replace(policy, num_passes=T)
+        meta = export_bundle(raw, fixed, tmp_path, {}, dtype=torch.float32, strip_zero_loras=True)
+        assert meta["present_sites"] == []
+        stored = mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
+        for p in range(2, T + 1):
+            for name in ("entry", *(f"mixers.{i}" for i in TAPS)):
+                reference = dense_titus(raw, name, x, m, fixed, p).numpy()
+                weights = plugin.fold_bridge(raw, name, p, T, fixed)
+                bridge = (plugin.TitusEntry if name == "entry" else plugin.TitusMixer)(weights, fixed)
+                with NoHostScalars():
+                    native = bridge(x, m)
+                fields = {k[len(prefix):]: tensor for prefix in (name + ".", f"pass.{p}.{name}.")
+                          for k, tensor in stored.items() if k.startswith(prefix)}
+                mlx_bridge = (runtime.TitusEntry if name == "entry" else runtime.TitusMixer)(fields, meta)
+                apple = np.asarray(mlx_bridge(mx.array(x.numpy()), mx.array(m.numpy())))
+                maximum_torch = max(maximum_torch, float(np.abs(native.numpy() - reference).max()))
+                maximum_mlx = max(maximum_mlx, float(np.abs(apple - reference).max()))
+    print(f"Published 4x2048 FP32 bridge max_abs: vLLM={maximum_torch:.9g}, MLX={maximum_mlx:.9g}")
+    assert maximum_torch < 2e-6 and maximum_mlx < 2e-6
+
+
+@pytest.mark.parametrize("T,control", [(1, False), (1, True), (2, False), (3, False)])
+def test_v2_unsloth_normal_load_and_exact_turn_reuse(unsloth_checkpoint, tmp_path, monkeypatch, T, control):
+    mx = pytest.importorskip("mlx.core")
+    from mlx_qwen4_loop import MAC_PRESETS, looped_qwen4_mlx as runtime
+    from vllm_qwen4_loop import SCHEMA_V2, layers as l
+    root, source, legacy = unsloth_checkpoint
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda *a, **k: str(root))
+    hidden = source.args.text.hidden_size
+    def reduced(args):
+        args.text.hidden_size = hidden
+        return type(source)(args)
+    monkeypatch.setattr(runtime, "Model", reduced)
+    monkeypatch.setitem(l.GEOMETRY, "hidden_size", hidden)
+    # Derive the fixture's logical widths before running the production sidecar validators.
+    for site in l.QSA:
+        key = f"pi.lora.15.{site}"
+        monkeypatch.setitem(l.QSA, site, (legacy[key + ".B"].shape[0], legacy[key + ".A"].shape[1]))
+    for site in l.GDN:
+        key = f"loop.core_lora.12.linear_attn.{site}"
+        monkeypatch.setitem(l.GDN, site, (legacy[key + ".B"].shape[0], legacy[key + ".A"].shape[1]))
+    for site in l.SHARED:
+        key = f"loop.core_lora.12.{site}"
+        monkeypatch.setitem(l.SHARED, site, (legacy[key + ".B"].shape[0], legacy[key + ".A"].shape[1]))
+    policy = Policy(T, not control, .15, schema_version=SCHEMA_V2, control_t1=control,
+                    gate_lora_rank=1, coda_gate_lora_rank=1, coda_lora_layers=4,
+                    entry_rank=4, mixer_rank=4, pi_lora_rank=3, pi_lora_alpha=6.,
+                    loop_cd_guard_tool_calls=True, loop_lora_alpha=1., loop_cd_outlier_thresh=8.)
+    gen = torch.Generator().manual_seed(222)
+    raw = {k: torch.randn(shape, generator=gen) * .03 for k, shape in l.expected_shapes(policy).items()}
+    meta = export_bundle(raw, policy, tmp_path, {}, strip_zero_loras=True)
+    model = runtime.load_model(MAC_PRESETS["unsloth-dynamic"], tmp_path, tool_delimiters=(5, 9))
+    assert isinstance(model, runtime.LoopedQwen4MLX) and len(model.make_cache()) == 40 + (T-1)*16
+    assert model.base.lm_head.bits == 8
+    pi = {r["visit"] for r in meta["present_sites"] if "pi" in r["ranks"]}
+    assert pi == (set() if control else {i+(T-1)*16 for i in PI_LAYERS})
+    weights = mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
+    plain = runtime.LoopedQwen4MLX(source, meta, weights, tool_delimiters=(5, 9))
+    ids = mx.array([[2, 5, 4, 9, 3]])
+    assert mx.array_equal(model(ids, cache=model.make_cache()), plain(ids, cache=plain.make_cache())).item()
+    assert_exact_turn_reuse(model, monkeypatch)

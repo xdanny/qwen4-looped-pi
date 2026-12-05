@@ -414,12 +414,15 @@ def main(argv=None):
 
     tokenizer = NativeChat(args.tokenizer_dir)
     base_model = args.base_model or MAC_PRESETS[args.preset or "32gb"]
-    model = load_model(base_model, args.sidecar, args.engram, fuse_projections=args.fuse_projections)
+    model = load_model(base_model, args.sidecar, args.engram, fuse_projections=args.fuse_projections,
+                       tool_delimiters=(tokenizer.call_open, tokenizer.call_close))
     generate = MLXGenerator(model, tokenizer.end, args.context, args.prefill_step_size, args.prefix_cache)
     if args.benchmark:
         import mlx.core as mx
         print(json.dumps({"base_model": base_model, "hub_revision": BASES.get(base_model),
                           "sidecar": str(args.sidecar), "num_passes": getattr(model, "T", 1),
+                          "control_t1": getattr(model, "meta", {}).get("control_t1", False),
+                          "policy_sha256": getattr(model, "meta", {}).get("sha256"),
                           "device": str(mx.default_device()), "engram": args.engram,
                           "prefill_step_size": args.prefill_step_size, "prefix_cache": args.prefix_cache,
                           "fuse_projections": args.fuse_projections}), flush=True)

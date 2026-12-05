@@ -211,7 +211,7 @@ def update(args, path, output):
         raise rlvr.ParityError("Invalid rollout task cursors")
     if (args.mode == "toy") != (profile.base_model == TOY_MODEL):
         raise ValueError("Choose the mode that matches the snapshot base model")
-    if profile.loop_cd_omega != 0 or profile.loop_config["carry_suppressed"]:
+    if profile.loop_cd_omega != 0 or profile.loop_config.get("carry_suppressed", False) or profile.loop_config.get("anchor_only", False):
         raise rlvr.ParityError("RLVR replay requires intact carry and LoopCD omega zero")
     quantized = profile.quantized_checkpoint, profile.quantized_checkpoint_revision
     if args.mode == "qwen4_fp8" and any(quantized) and quantized != (FP8_MODEL, FP8_REVISION):
@@ -239,10 +239,12 @@ def update(args, path, output):
         state_source = args.snapshot / "trainer.pt"
     state = torch.load(state_source, weights_only=True, map_location="cpu") if state_source else None
     resume = state is not None and state["arm"] == args.arm
+    resolved_cfg = profile.resolved_config()
     if resume and (
         state["cursor"] != batch["start_cursor"]
         or state["stats"]["objective"] != args.objective
         or state["stats"]["efficiency_shaping"] != args.efficiency_shaping
+        or state["stats"].get("behavioral_shaping", False) != args.behavioral_shaping
     ):
         raise rlvr.ParityError("Resume requires the recorded cursor, objective and reward shaping")
 
@@ -251,14 +253,22 @@ def update(args, path, output):
         if not torch.cuda.is_available():
             raise RuntimeError("qwen4_fp8 requires CUDA. Use --mode toy for a CPU run.")
         torch.cuda.reset_peak_memory_stats()
-    wrapper = load_model(args.mode, args.model_dir, profile.renderer_hash)
+    # Resolve profile config BEFORE constructing wrapper so both v1 and v2 checkpoints restore cleanly.
+    wrapper = load_model(args.mode, args.model_dir, profile.renderer_hash, loop_config=resolved_cfg)
     load_snapshot(wrapper, args.snapshot)
-    # Replay chooses each group's logged horizon. Publish a Pi-enabled default for serving.
+    default_depth = (
+        int(args.default_depth)
+        if args.default_depth is not None
+        else ((3 if resolved_cfg.is_v2 else 2) if args.arm == "LP" else 1)
+    )
     wrapper.loop_config = replace(
         wrapper.loop_config,
         pi_enabled=True,
-        num_passes=2 if args.arm == "LP" else 1,
+        num_passes=default_depth,
         carry_suppressed=False,
+        anchor_only=False,
+        anchor_dropout=0.0,
+        control_t1=False,
         loop_cd_omega=0.0,
     )
 
@@ -278,28 +288,60 @@ def update(args, path, output):
     else:
         bindings = rlvr.bind_replay(wrapper)
 
-    optimizer = torch.optim.AdamW(
-        [
-            {"params": bindings.pi, "lr": args.pi_lr},
-            {"params": bindings.loop, "lr": args.loop_lr},
-        ],
-        betas=(0.9, 0.95),
-        weight_decay=0.0,
-    )
+    clip_groups = None
+    if resolved_cfg.is_v2:
+        param_groups, clip_groups = wrapper.build_v42_param_groups(
+            base_lr=args.loop_lr,
+            g_state_mult=args.g_state_mult,
+            pi_lr=args.pi_lr,
+            loop_lora_lr=args.loop_lr,
+            weight_decay=0.01,
+            freeze_bridge=False,
+            freeze_pi=False,
+            freeze_loop_lora=not resolved_cfg.has_loop_loras,
+        )
+        optimizer = torch.optim.AdamW(param_groups, betas=(0.9, 0.95))
+    else:
+        optimizer = torch.optim.AdamW(
+            [
+                {"params": bindings.pi, "lr": args.pi_lr},
+                {"params": bindings.loop, "lr": args.loop_lr},
+            ],
+            betas=(0.9, 0.95),
+            weight_decay=0.0,
+        )
     step = state["step"] if resume else 0
     if resume:
         optimizer.load_state_dict(state["optimizer"])
         # Re-apply current CLI learning rates so cosine schedules take effect across blocks.
-        optimizer.param_groups[0]["lr"] = args.pi_lr
-        optimizer.param_groups[1]["lr"] = args.loop_lr
+        if resolved_cfg.is_v2:
+            n_mixers = max(1, len(resolved_cfg.mixer_layers))
+            lr_map = {
+                "g_state_base": args.loop_lr * args.g_state_mult,
+                "g_mix_base": args.loop_lr,
+                "mixer_gamma": args.loop_lr / math.sqrt(float(n_mixers)),
+                "pass_rem_dk_norm": 0.4 * args.loop_lr,
+                "bridge_2d": args.loop_lr,
+                "loop_lora": args.loop_lr,
+                "pi_qsa_lora": args.pi_lr,
+            }
+            for grp in optimizer.param_groups:
+                gname = grp.get("group_name")
+                if gname in lr_map:
+                    grp["lr"] = lr_map[gname]
+                    grp["base_lr"] = lr_map[gname]
+        else:
+            optimizer.param_groups[0]["lr"] = args.pi_lr
+            optimizer.param_groups[1]["lr"] = args.loop_lr
     if state:
         rlvr.restore_rng(state["rng"])
     del state
 
+    head_chunk = int(args.head_chunk) if args.head_chunk is not None else (256 if resolved_cfg.is_v2 else 128)
     ref_logprobs = None
     if args.kl_beta > 0.0:
         ref_logprobs = rlvr.compute_reference_logprobs(
-            wrapper, bindings, groups, ref_snapshot=args.ref_snapshot
+            wrapper, bindings, groups, ref_snapshot=args.ref_snapshot, head_chunk=head_chunk
         )
 
     clip_low = args.gspo_clip_low if args.objective == "gspo" else args.grpo_clip_low
@@ -313,10 +355,16 @@ def update(args, path, output):
         step=step,
         objective=args.objective,
         efficiency_shaping=args.efficiency_shaping,
+        behavioral_shaping=args.behavioral_shaping,
         clip_low=clip_low,
         clip_high=clip_high,
         kl_beta=args.kl_beta,
         ref_logprobs=ref_logprobs,
+        head_chunk=head_chunk,
+        lam_prog_rl=args.lam_prog_rl,
+        margin_prog_rl=args.margin_prog_rl,
+        clip_groups=clip_groups,
+        unlock_loop_step0=args.unlock_loop_step0,
     )
     if not stats["updated"]:
         tied_parity, tied_bias = parity_for_tied_groups(bindings, groups)
@@ -380,13 +428,38 @@ def main(argv=None):
     p.add_argument("--arm", choices=("P", "LP"), required=True)
     p.add_argument("--objective", choices=("grpo", "gspo"), default="grpo")
     p.add_argument("--efficiency-shaping", action="store_true")
+    p.add_argument(
+        "--behavioral-shaping",
+        action="store_true",
+        help="v4.2-Pi bounded anti-silence / anti-dup progress shaping (out_pen=0.0, [-0.12, +0.08])",
+    )
     p.add_argument("--gspo-clip-low", type=float, default=0.85, help="Lower GSPO sequence ratio clip bound")
     p.add_argument("--gspo-clip-high", type=float, default=1.15, help="Upper GSPO sequence ratio clip bound")
     p.add_argument("--grpo-clip-low", type=float, default=0.8, help="Lower GRPO token ratio clip bound")
     p.add_argument("--grpo-clip-high", type=float, default=1.2, help="Upper GRPO token ratio clip bound")
     p.add_argument("--pi-lr", type=float, default=2e-5, help="Learning rate for Pi QSA LoRA parameters")
     p.add_argument("--loop-lr", type=float, default=3e-6, help="Learning rate for Loop adapter parameters")
+    p.add_argument("--g-state-mult", type=float, default=3.0, help="v4.2 g_state_base LR multiplier over --loop-lr")
     p.add_argument("--kl-beta", type=float, default=0.0, help="Optional KL regularization coefficient")
+    p.add_argument(
+        "--lam-prog-rl",
+        type=float,
+        default=0.0,
+        help="v4.2 T=3 Depth-Contrastive progressive margin weight on winning rollouts (e.g. 0.25)",
+    )
+    p.add_argument(
+        "--margin-prog-rl",
+        type=float,
+        default=0.002,
+        help="v4.2 Depth-Contrastive progressive margin in nats (default 0.002)",
+    )
+    p.add_argument(
+        "--unlock-loop-step0",
+        action="store_true",
+        help="Update v4.2 loop bridge starting from RLVR step 0 (default: step > 0 for v1 compat)",
+    )
+    p.add_argument("--default-depth", type=int, default=None, help="Serving default num_passes in saved profile.json")
+    p.add_argument("--head-chunk", type=int, default=None, help="Chunk size for LM head projection during replay")
     p.add_argument(
         "--ref-snapshot",
         type=Path,

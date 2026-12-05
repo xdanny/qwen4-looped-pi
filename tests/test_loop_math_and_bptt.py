@@ -3,6 +3,7 @@
 import hashlib
 import itertools
 import json
+import math
 from pathlib import Path
 from unittest.mock import patch
 
@@ -510,3 +511,455 @@ def test_native_text_and_conditional_containers(container):
     replay = model.forward_from_anchors(model.extract_prelude_anchors(ids), num_passes=3)
     assert torch.equal(getattr(replay, field), getattr(trained, field))
     assert not torch.equal(getattr(trained, field), getattr(stock, field))
+
+
+# ==============================================================================
+# Open-Channel v4.2-Pi (`qwen4_loop_pi_v2`) Contract, Math, BPTT & Trainer Tests
+# ==============================================================================
+
+
+def v42_tiny_config(**overrides):
+    defaults = dict(
+        hidden_size=64,
+        num_hidden_layers=12,
+        core_start=3,
+        core_end=8,
+        mixer_layers=(3, 5, 6, 7),
+        pi_qsa_layers=(3, 5, 6, 7, 9),
+        entry_rank=8,
+        mixer_rank=8,
+        pi_lora_rank=4,
+        pi_lora_alpha=8.0,
+        num_passes=3,
+        pi_enabled=False,
+        pi_pass_mode="final_pass_only",
+    )
+    defaults.update(overrides)
+    return LoopedQwen4Config.v42(**defaults)
+
+
+def tiny_v42(**overrides):
+    base_kwargs = {}
+    for k in ("base_model_id", "base_revision", "renderer_hash"):
+        if k in overrides:
+            base_kwargs[k] = overrides.pop(k)
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(73)
+        return LoopedQwen4MoeWrapper(Qwen4MoeForCausalLM(tiny_config()), v42_tiny_config(**overrides), **base_kwargs)
+
+
+def test_v42_full_parameter_counts_and_canonical_keys():
+    c = LoopedQwen4Config.v42()
+    # Entry: 3,276,800 + 4 mixers * 2,220,032 (8,880,128) = 12,156,928; Pi QSA: 3,440,640; Joint: 15,597,568
+    expected = {"loop": 12_156_928, "pi": 3_440_640, "joint": 15_597_568}
+    assert count_adapter_parameters(c) == expected
+    config_path = Path(__file__).resolve().parents[1] / "research/qwen4_config.json"
+    t = Qwen4MoeTextConfig.from_dict(json.loads(config_path.read_text())["text_config"])
+    with torch.device("meta"):
+        model = LoopedQwen4MoeWrapper(Qwen4MoeForCausalLM(t), c)
+    assert count_adapter_parameters(c, t) == expected
+    assert sum(p.numel() for p in model.loop.parameters()) == expected["loop"]
+    assert sum(p.numel() for p in model.pi.parameters()) == expected["pi"]
+    keys = model._adapter_tensors()
+    # Exact canonical v2 keys (no C selector, no loop.layers.* in Zero-LoRA Phase A!)
+    assert "loop.workspace_entry.entry_a" in keys and keys["loop.workspace_entry.entry_a"].shape == (128, 16384)
+    assert keys["loop.workspace_entry.entry_b"].shape == (8192, 128)
+    assert keys["loop.workspace_entry.norm_s.weight"].shape == (4, 2048)
+    assert keys["loop.workspace_entry.norm_a.weight"].shape == (4, 2048)
+    assert keys["loop.workspace_entry.g_state_base"].shape == (4, 2048)
+    assert keys["loop.workspace_entry.g_state_pass"].shape == (3, 4, 2048)
+    assert keys["loop.cross_pass_mixers.27.mix_a"].shape == (128, 8192)
+    assert keys["loop.cross_pass_mixers.27.gamma_rem"].shape == (3, 4, 2048)
+    assert keys["pi.lora.31.q_proj.A"].shape == (32, 2048)
+    assert not any(".C" in k for k in keys)
+    assert not any(k.startswith("loop.layers.") for k in keys)
+
+
+def test_v42_zero_init_exact_identity_and_step0_gradients():
+    m = tiny_v42(pi_enabled=False).eval()
+    ids = token_ids(7)
+    with torch.inference_mode():
+        stock = m.base_model(ids, use_cache=False).logits
+        t1 = m(ids, num_passes=1, pi_enabled=False, use_cache=False).logits
+        t2 = m(ids, num_passes=2, pi_enabled=False, use_cache=False).logits
+        t3 = m(ids, num_passes=3, pi_enabled=False, use_cache=False).logits
+    assert torch.equal(stock, t1)
+    assert (t2 - stock).abs().max().item() == 0.0
+    assert (t3 - stock).abs().max().item() == 0.0
+
+    # In train mode at step 0, final pass (p=3 -> j=1, k=0) receives nonzero gradients immediately,
+    # T=2 hits (j=0, k=0), and once g_state_base opens (step >= 1), BPTT flows into BOTH passes (j=0,1; k=0,1)!
+    m.train()
+    m.zero_grad(set_to_none=True)
+    m(ids, num_passes=3, pi_enabled=False, use_cache=False).logits.square().mean().backward()
+    we = m.loop.workspace_entry
+    assert we.g_state_base.grad.abs().max() > 0
+    assert we.g_mix_base.grad.abs().max() > 0
+    assert we.g_state_pass.grad[1].abs().max() > 0 and we.g_state_rem.grad[0].abs().max() > 0
+    assert all(mix.gamma.grad.abs().max() > 0 for mix in m.loop.cross_pass_mixers.values())
+    assert all(p.grad is None for p in m.pi.parameters())
+
+    m.zero_grad(set_to_none=True)
+    m(ids, num_passes=2, pi_enabled=False, use_cache=False).logits.square().mean().backward()
+    assert we.g_state_pass.grad[0].abs().max() > 0 and we.g_state_rem.grad[0].abs().max() > 0
+
+    with torch.no_grad():
+        we.g_state_base.fill_(0.05)
+    m.zero_grad(set_to_none=True)
+    m(ids, num_passes=3, pi_enabled=False, use_cache=False).logits.square().mean().backward()
+    assert we.g_state_pass.grad[0].abs().max() > 0 and we.g_state_pass.grad[1].abs().max() > 0
+    assert we.g_state_rem.grad[0].abs().max() > 0 and we.g_state_rem.grad[1].abs().max() > 0
+
+
+@pytest.mark.parametrize("s_hat_mode", ("mul_ref_rms", "rms_match"))
+@pytest.mark.parametrize("delta_rms_match", (True, False))
+def test_v42_bridges_match_titus_reference_and_distinguish_s_hat_modes(s_hat_mode, delta_rms_match):
+    import sys
+
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "refs/loopedqwen-next/src"))
+    from looped_qwen_next.loop_math import FourStreamWorkspaceEntry, GroupedCrossPassMixer
+    from qwen4_looped_pi.loop_modules import HCCrossPassMixerV42, HCWorkspaceEntryV42
+
+    torch.manual_seed(4103)
+    gains = torch.tensor([0.125, 1.0, 4.0, 8.0]).view(1, 1, 4, 1)
+    a = (torch.randn(2, 4, 4, 64) * gains).flatten(-2)
+    s = (torch.randn(2, 4, 4, 64) * gains).flatten(-2)
+
+    ours_e = HCWorkspaceEntryV42(
+        64, 4, 8, max_extra_passes=7, max_trained_passes=3, s_hat_mode=s_hat_mode, delta_rms_match=delta_rms_match
+    ).eval()
+    ref_e = FourStreamWorkspaceEntry(
+        4, 64, 8, max_extra_passes=7, s_hat_mode=s_hat_mode, delta_rms_match=delta_rms_match
+    ).eval()
+    with torch.no_grad():
+        for p in ours_e.parameters():
+            p.copy_(torch.randn_like(p) * 0.15)
+        ref_e.load_state_dict(ours_e.state_dict())
+
+    ours_m = HCCrossPassMixerV42(
+        64, 4, 8, max_extra_passes=7, max_trained_passes=3, delta_rms_match=delta_rms_match
+    ).eval()
+    ref_m = GroupedCrossPassMixer(4, 64, 8, max_extra_passes=7, delta_rms_match=delta_rms_match).eval()
+    with torch.no_grad():
+        for p in ours_m.parameters():
+            p.copy_(torch.randn_like(p) * 0.15)
+        ref_m.load_state_dict(ours_m.state_dict())
+
+    for (p, T), (pi, ri) in (((2, 2), (0, 0)), ((2, 3), (0, 1)), ((3, 3), (1, 0))):
+        torch.testing.assert_close(ours_e(a, s, p, T), ref_e(a, s, pi, ri), rtol=1e-6, atol=1e-6)
+        torch.testing.assert_close(ours_m(a, s, p, T), ref_m(a, s, pi, ri), rtol=1e-6, atol=1e-6)
+
+    # Confirm anchor_only returns bare anchor / bypasses mixer, and force_carry differs from zero-gate.
+    assert torch.equal(ours_e(a, s, 2, 2, anchor_only=True), a)
+    assert torch.equal(ours_m(a, s, 2, 2, anchor_only=True), a)
+    assert not torch.equal(ours_e(a, s, 2, 2, force_carry=True), ours_e(a, s, 2, 2, force_carry=False))
+
+    # Confirm mul_ref_rms and rms_match genuinely differ when norm_s.weight is nonuniform!
+    if s_hat_mode == "mul_ref_rms" and delta_rms_match:
+        alt = HCWorkspaceEntryV42(
+            64, 4, 8, max_extra_passes=7, max_trained_passes=3, s_hat_mode="rms_match", delta_rms_match=True
+        ).eval()
+        alt.load_state_dict(ours_e.state_dict())
+        diff = (ours_e(a, s, 2, 2) - alt(a, s, 2, 2)).abs().max().item()
+        assert diff > 1e-2, f"Expected mul_ref_rms vs rms_match to differ, got {diff}"
+
+
+def test_v42_anchor_dropout_and_loop_cd_modes_outlier_and_span_guard():
+    from qwen4_looped_pi.loop_modules import HCWorkspaceEntryV42
+
+    torch.manual_seed(4103)
+    gains = torch.tensor([0.125, 1.0, 4.0, 8.0]).view(1, 4, 1)
+    # Packed 2D [4, 4*64] (N == hc_count == 4!): test explicit has_stream_axis=False!
+    s_t = (torch.randn(4, 4, 64) * gains).flatten(-2)
+    s_ref = (torch.randn(4, 4, 64) * gains).flatten(-2)
+
+    cd_ps = apply_loop_cd_hidden(s_t, s_ref, 0.20, True, hc_count=4, has_stream_axis=False, rms_mode="per_stream")
+    cd_gl = apply_loop_cd_hidden(s_t, s_ref, 0.20, True, hc_count=4, has_stream_axis=False, rms_mode="global")
+    assert (cd_ps - cd_gl).abs().max().item() > 0.1, "per_stream and global RMS must differ on unequal stream gains"
+
+    # Inject a massive outlier coordinate on D=256 (sqrt(256)=16 > 8.0) and verify outlier_rms_thresh=8.0 keeps it bit-exact!
+    s_big = (torch.randn(4, 4, 256) * gains).flatten(-2)
+    r_big = (torch.randn(4, 4, 256) * gains).flatten(-2)
+    s_big[0, 5] = 500.0
+    cd_guarded = apply_loop_cd_hidden(
+        s_big, r_big, 0.25, True, hc_count=4, has_stream_axis=False, rms_mode="per_stream", outlier_rms_thresh=8.0
+    )
+    assert cd_guarded[0, 5].item() == 500.0
+
+    # Tool-call span guard (`active_mask`): tokens with active_mask=False stay bit-exact unchanged!
+    active = torch.tensor([True, False, True, False])
+    cd_span = apply_loop_cd_hidden(
+        s_t, s_ref, 0.25, True, hc_count=4, has_stream_axis=False, rms_mode="per_stream", active_mask=active
+    )
+    assert torch.equal(cd_span[1], s_t[1]) and torch.equal(cd_span[3], s_t[3])
+    assert not torch.equal(cd_span[0], s_t[0])
+
+    # Anchor dropout applies in train() mode and is disabled in eval() mode.
+    entry = HCWorkspaceEntryV42(64, 4, 8, anchor_dropout=0.25)
+    with torch.no_grad():
+        entry.g_state_base.fill_(0.1)
+    a3, s3 = s_t.unsqueeze(0), s_ref.unsqueeze(0)
+    entry.eval()
+    assert torch.equal(entry(a3, s3, 2, 2), entry(a3, s3, 2, 2))
+    entry.train()
+    torch.manual_seed(1)
+    y1 = entry(a3, s3, 2, 2)
+    torch.manual_seed(2)
+    y2 = entry(a3, s3, 2, 2)
+    assert not torch.equal(y1, y2)
+
+
+def test_v42_final_pass_only_pi_keeps_pass1_nograd_and_bptt_ckpt_parity():
+    m = tiny_v42(pi_enabled=True, pi_pass_mode="final_pass_only").train()
+    with torch.no_grad():
+        for p in (*m.bridge_parameters(), *m.pi_parameters()):
+            p.add_(torch.randn_like(p) * 0.04)
+    ids = token_ids(7, batch=2)
+
+    # Pass 1 exit must NOT require grad and must match stock Pass 1 bit-for-bit!
+    with torch.no_grad():
+        m.eval()
+        stock_p1 = m(ids, num_passes=1, pi_enabled=False, use_cache=False, return_core_exits=True)
+        # Note: stock fast path delegates to base_model; run anchors -> T=1 pi=False via forward_from_anchors!
+        anc = m.extract_prelude_anchors(ids)
+        stock_anc = m.forward_from_anchors(anc, num_passes=1, pi_enabled=False, return_core_exits=True)
+        # P0 symmetry: T=1 with pi_pass_mode="final_pass_only" == "all_passes"!
+        p0_final = m(ids, num_passes=1, pi_enabled=True, pi_pass_mode="final_pass_only", use_cache=False).logits
+        p0_all = m(ids, num_passes=1, pi_enabled=True, pi_pass_mode="all_passes", use_cache=False).logits
+        assert torch.equal(p0_final, p0_all)
+        # T=3 final_pass_only differs from all_passes when Pi is nonzero!
+        t3_final = m(ids, num_passes=3, pi_enabled=True, pi_pass_mode="final_pass_only", use_cache=False).logits
+        t3_all = m(ids, num_passes=3, pi_enabled=True, pi_pass_mode="all_passes", use_cache=False).logits
+        assert not torch.equal(t3_final, t3_all)
+
+    m.train()
+    grads_pair = []
+    for ckpt in (False, True):
+        m.gradient_checkpointing = ckpt
+        m.zero_grad(set_to_none=True)
+        out = m(ids, num_passes=3, pi_enabled=True, pi_pass_mode="final_pass_only", labels=ids, use_cache=False, return_core_exits=True)
+        assert not out.core_exits[0].requires_grad, "Pass 1 must remain under torch.no_grad() in final_pass_only!"
+        assert out.core_exits[1].requires_grad and out.core_exits[2].requires_grad
+        torch.testing.assert_close(out.core_exits[0], stock_anc.core_exits[0], rtol=0, atol=0)
+        out.loss.backward()
+        grads = {n: p.grad.clone() for n, p in m.named_parameters() if not n.startswith("base_model.")}
+        assert all(g is not None and g.isfinite().all() for g in grads.values())
+        assert any(n.startswith("pi.lora.") and g.abs().max() > 0 for n, g in grads.items())
+        assert any(n.startswith("loop.workspace_entry.") and g.abs().max() > 0 for n, g in grads.items())
+        grads_pair.append(grads)
+    for k in grads_pair[0]:
+        torch.testing.assert_close(grads_pair[0][k], grads_pair[1][k], rtol=2e-6, atol=1e-8, msg=k)
+
+
+def test_v42_profile_manifest_roundtrip_validation_and_param_groups(tmp_path):
+    m = tiny_v42(pi_enabled=False).eval()
+    with torch.no_grad():
+        m.loop.workspace_entry.g_state_base.fill_(0.05)
+
+    # 1. Loop-only v2 save (omits pi_adapter.safetensors!) + from_profile load.
+    loop_dir = tmp_path / "loop_only"
+    man = m.save_adapters(loop_dir, include_pi=False)
+    assert man.schema_version == "qwen4_loop_pi_v2"
+    assert man.pi_sha256 == "" and not (loop_dir / "pi_adapter.safetensors").exists()
+    assert man == ProfileManifest.from_json(man.to_json())
+    restored = LoopedQwen4MoeWrapper.from_profile(tiny_v42().base_model, loop_dir).eval()
+    assert torch.equal(restored.loop.workspace_entry.g_state_base, m.loop.workspace_entry.g_state_base)
+
+    # 2. Conflicting top-level vs nested field rejected in v2; unknown field rejected in v1!
+    bad_v2 = json.loads((loop_dir / "profile.json").read_text())
+    bad_v2["num_passes"] = 2  # disagrees with loop_config["num_passes"] == 3
+    with pytest.raises(ValueError, match="Conflicting"):
+        ProfileManifest.from_json(json.dumps(bad_v2))
+
+    bad_v1 = ProfileManifest().to_json()
+    bad_v1_dict = json.loads(bad_v1)
+    bad_v1_dict["s_hat_mode"] = "mul_ref_rms"
+    with pytest.raises(ValueError, match="Unknown qwen4_loop_pi_v1"):
+        ProfileManifest.from_json(json.dumps(bad_v1_dict))
+
+    # 3. Decoupled param groups & per-group clip lists!
+    groups, clip_groups = m.build_v42_param_groups(
+        base_lr=1.5e-4, g_state_mult=16.0, pi_lr=1.2e-4, freeze_bridge=False, freeze_pi=False
+    )
+    by_name = {g["group_name"]: g for g in groups}
+    assert math.isclose(by_name["g_state_base"]["lr"], 2.4e-3) and by_name["g_state_base"]["weight_decay"] == 0.0
+    assert math.isclose(by_name["g_mix_base"]["lr"], 1.5e-4) and by_name["g_mix_base"]["weight_decay"] == 0.0
+    assert math.isclose(by_name["mixer_gamma"]["lr"], 1.5e-4 / 2.0)  # sqrt(4 mixers) = 2
+    assert math.isclose(by_name["pass_rem_dk_norm"]["lr"], 6.0e-5)
+    assert math.isclose(by_name["bridge_2d"]["lr"], 1.5e-4) and by_name["bridge_2d"]["weight_decay"] == 0.01
+    assert math.isclose(by_name["pi_qsa_lora"]["lr"], 1.2e-4)
+    assert set(clip_groups) == {"gates_1d", "bridge_2d", "pi_qsa_lora"}
+
+
+def test_v42_behavioral_shaping_and_stage1a_stage1b_smoke(tmp_path):
+    from qwen4_looped_pi import training_rlvr as rlvr
+    from qwen4_looped_pi import training_sft as sft
+
+    # 1. Verify v4.2 behavioral anti-silence & anti-dup shaping (out_pen=0.0, bounded [-0.12, +0.08], 0.25x on 0/4!)
+    ep_good_fail = {
+        "reward": 0,
+        "patch_bytes": 420,
+        "edits": 2,
+        "nf_txt_ratio": 0.85,
+        "dup_bash_ratio": 0.0,
+        "output_tokens": 99999,  # huge token count -> out_pen MUST be 0.0!
+        "budget": {"max_episode_tokens": 24576},
+    }
+    ep_silent_spin = {
+        "reward": 0,
+        "patch_bytes": 0,
+        "edits": 0,
+        "nf_txt_ratio": 0.0,
+        "dup_bash_ratio": 0.50,
+        "output_tokens": 100,
+        "budget": {"max_episode_tokens": 24576},
+    }
+    ep_solve = {**ep_good_fail, "reward": 1}
+    r_good = rlvr.shaped_reward(ep_good_fail, behavioral_shaping=True)
+    r_spin = rlvr.shaped_reward(ep_silent_spin, behavioral_shaping=True)
+    r_win = rlvr.shaped_reward(ep_solve, behavioral_shaping=True)
+    assert -0.12 <= r_spin < 0.0 < r_good <= 0.08
+    assert r_win == 1.0 + r_good and r_win > r_good + 0.8
+    adv_zero_grp = rlvr.relative_advantages([ep_good_fail, ep_silent_spin], behavioral_shaping=True)
+    assert adv_zero_grp[0] > 0.0 and adv_zero_grp[1] < 0.0
+
+    # 2. Smoke-test Stage 1A (Zero-LoRA) + Stage 1B (Pi QSA final_pass_only) end-to-end on CPU!
+    wrapper = tiny_v42(pi_enabled=False, anchor_dropout=0.1, base_revision="tiny-v42", renderer_hash="rh-v42")
+    bindings = sft.bind_stage1(wrapper, quantization="toy-fp32", kernel_revision="test-v42")
+    batches = []
+    for seed_i in range(3):
+        ids = token_ids(11) + seed_i
+        ids = ids.clamp_max(95)
+        amask = torch.zeros_like(ids, dtype=torch.bool)
+        amask[:, 4:] = True
+        rmask = torch.zeros_like(ids, dtype=torch.bool)
+        rmask[:, 2:] = True
+        cw = torch.ones_like(ids, dtype=torch.float32)
+        cw[:, 4:7] = 1.5
+        batches.append(
+            {
+                "input_ids": ids,
+                "assistant_mask": amask,
+                "retention_mask": rmask,
+                "attention_mask": torch.ones_like(ids, dtype=torch.bool),
+                "ce_weights": cw,
+            }
+        )
+    paths = sft.produce_prelude_anchors(bindings, batches, tmp_path / "anchors")
+    hist_1a, sum_1a = sft.train_stage1a_v42(
+        bindings,
+        paths[:1],
+        paths[1:2],
+        paths[2:],
+        steps=2,
+        grad_accum=2,
+        head_chunk=4,
+        kl_topk=8,
+        stop_token_ids=(2,),
+        eval_every=2,
+        export_dir=tmp_path / "stage1a_out",
+    )
+    assert len(hist_1a) == 2 and all(math.isfinite(r["loss"]) for r in hist_1a)
+    assert sum_1a["final"]["mean_abs_tanh_g_state_base"] > 0.0
+    assert (tmp_path / "stage1a_out/loop_adapter.safetensors").is_file()
+    assert not (tmp_path / "stage1a_out/pi_adapter.safetensors").exists()
+
+    hist_1b, sum_1b = sft.train_stage1b_pi_v42(
+        bindings,
+        paths[:1],
+        paths[2:],
+        steps=2,
+        grad_accum=1,
+        head_chunk=4,
+        kl_topk=8,
+        export_dir=tmp_path / "stage1b_out",
+    )
+    assert len(hist_1b) == 2 and all(r["gradient_norm"] > 0 for r in hist_1b)
+    assert (tmp_path / "stage1b_out/adapter.safetensors").is_file()
+    prof_1b = ProfileManifest.from_json(tmp_path / "stage1b_out/profile.json")
+    assert prof_1b.schema_version == "qwen4_loop_pi_v2" and prof_1b.pi_pass_mode == "final_pass_only"
+
+    # 3. End-to-end v4.2 T=3 Depth-Contrastive GSPO RLVR update (lam_prog_rl=0.25 + behavioral_shaping + decoupled clip!)
+    wrapper.eval()
+    sampler = {"temperature": 1.0, "top_p": 1.0, "top_k": -1, "presence_penalty": 0.0, "repetition_penalty": 1.0}
+    prompt = [1, 9, 4, 7]
+    ep_list = []
+    with torch.no_grad():
+        for ei, reward in enumerate((1, 0)):
+            gen = torch.Generator().manual_seed(700 + ei)
+            actions, lps, greedys = [], [], []
+            out = wrapper(torch.tensor([prompt]), num_passes=3, pi_enabled=True, use_cache=True, logits_to_keep=1)
+            for tok_i in range(130):
+                dist = out.logits[:, -1].float().log_softmax(-1)
+                nxt = torch.multinomial(dist.exp(), 1, generator=gen)
+                actions.append(int(nxt[0, 0]))
+                lps.append(float(dist[0, nxt[0, 0]]))
+                greedys.append(int(dist[0].argmax()))
+                if tok_i < 129:
+                    out = wrapper(nxt, cache=out.cache, num_passes=3, pi_enabled=True, use_cache=True, logits_to_keep=1)
+            turn = {
+                "event": "turn",
+                "index": 0,
+                "policy": "v42-pol",
+                "request": {"model": "pi-v42-t3", **sampler},
+                "sampling": sampler,
+                "replay_ready": True,
+                "prompt_token_ids": prompt,
+                "sampled_token_ids": actions,
+                "chosen_logprobs": lps,
+                "greedy_ids": greedys,
+                "usage": {"prompt_tokens": len(prompt), "completion_tokens": len(actions)},
+                "text": "Inspecting the module before applying the fix." if reward else "",
+                "tool_calls": [{"function": {"name": "edit" if reward else "bash", "arguments": '{"command":"ls"}'}}],
+            }
+            ep_list.append(
+                {
+                    "task_id": "v42-toy-task",
+                    "seed": ei,
+                    "base_commit": "abc",
+                    "image": "fixture",
+                    "effort": "off",
+                    "policy": "v42-pol",
+                    "model": "pi-v42-t3",
+                    "turns": 1,
+                    "output_tokens": len(actions),
+                    "primitive_ops": 1,
+                    "classification": "solve" if reward else "test_fail",
+                    "reward": reward,
+                    "patch_bytes": 120 if reward else 0,
+                    "edits": 1 if reward else 0,
+                    "budget": {"max_episode_tokens": 256},
+                    "metadata": {"depth": 3, "renderer_hash": "rh"},
+                    "sampling": sampler,
+                    "samples": [turn],
+                }
+            )
+    rl_groups = [ep_list]
+    rl_bindings = rlvr.bind_replay(wrapper)
+    pg, cg = wrapper.build_v42_param_groups(
+        base_lr=1e-5, g_state_mult=3.0, pi_lr=4e-5, freeze_bridge=False, freeze_pi=False
+    )
+    rl_opt = torch.optim.AdamW(pg, betas=(0.9, 0.95))
+    rl_stats = rlvr.train_rlvr_update(
+        rl_bindings,
+        rl_groups,
+        rl_opt,
+        policy="v42-pol",
+        arm="LP",
+        step=1,
+        objective="gspo",
+        behavioral_shaping=True,
+        kl_beta=0.02,
+        lam_prog_rl=0.25,
+        margin_prog_rl=0.002,
+        head_chunk=32,
+        clip_groups=cg,
+    )
+    assert rl_stats["updated"] is True
+    assert rl_stats["behavioral_shaping"] is True
+    assert rl_stats["lam_prog_rl"] == 0.25
+    assert "group_grad_norms" in rl_stats and rl_stats["group_grad_norms"]["gates_1d"] > 0
+    assert rl_stats["group_grad_norms"]["pi_qsa_lora"] > 0
+    assert math.isfinite(rl_stats["mean_prog_loss"]) and math.isfinite(rl_stats["mean_prog_gain_rl"])
+
+

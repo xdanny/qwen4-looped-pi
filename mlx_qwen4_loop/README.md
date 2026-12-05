@@ -1,31 +1,40 @@
-# Run Qwen4 Looped + Pi on Apple Silicon
+# Run v4.2-Pi on an Apple Silicon Mac
 
-On a 32–48 GB Apple Silicon Mac, use `--preset unsloth-dynamic` with the Looped + Pi sidecar exported for two or three passes. Pi connects to the server at `http://127.0.0.1:8080/v1`. The same sidecar works with each supported base and sets the loop depth, Pi weights and LoopCD-Hidden settings. You can change reasoning effort per request.
+On a 32–48 GB Mac, use **Option A** with `--preset unsloth-dynamic` to run the joint Looped + Pi adapter. Pi connects at `http://127.0.0.1:8080/v1`. The same native adapter works with the 64 GB and 128 GB MLX presets. **Option B** runs the adapter on a Qwen4 Cooler Pack with sushi’s native Zig/Metal engine.
 
-## 1. Export a trained checkpoint
+T=2 runs the 16-layer Core twice. T=3 runs it three times. Both v4.2-Pi adapters apply Pi to Q/K/V/O on the final visit to Core layers 15, 19, 23 and 27 and once at Coda layer 31. Choose the sidecar for the depth and runtime you want.
 
-Run these commands from the repository root on the machine that has the training checkpoint. The exporter uses CPU PyTorch and safetensors. Set `profile` to the actual profile produced by training.
+## Export the sidecars
+
+If you already have the release, skip to your runtime. To reproduce the CPU export, run these commands from the repository root on the machine holding the checkpoint. Set `profile` to a later checkpoint to serve its learned Pi weights.
 
 ```bash
 python -m pip install torch safetensors numpy
-profile=/path/to/checkpoint/profile.json
-python -m mlx_qwen4_loop.export_mlx \
-  --profile "$profile" --num-passes 2 --pi-enabled \
-  --out-dir qwen4-pi-t2
+profile=checkpoints/rlvr_v42/init_lp_0000/profile.json
+for depth in 2 3; do
+  python -m mlx_qwen4_loop.export_mlx \
+    --profile "$profile" --num-passes "$depth" --pi-enabled --strip-zero-loras \
+    --out-dir "release/mlx/default_t$depth"
+done
+python -m mlx_qwen4_loop.export_sushi --profile "$profile" --out-dir release
 ```
 
-The exporter reads either the sibling files `loop_adapter.safetensors` and `pi_adapter.safetensors`, or the unified `adapter.safetensors`. It checks the source digests in the profile. Copy the complete `qwen4-pi-t2` directory to the Mac. It contains `loop_adapter_mlx.safetensors` and `loop_adapter_mlx.json`. The server verifies the tensor file against the SHA-256 digest in the JSON file.
+Both exporters accept the unified `adapter.safetensors` or the sibling files `loop_adapter.safetensors` and `pi_adapter.safetensors` and check the profile’s source digests. Copy the chosen directories to the same paths under `release/` on the Mac. Each contains `loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`. The native server verifies the SHA-256 in the manifest.
 
-Omit policy flags to keep the training profile's settings. Set a guidance strength with `--loop-cd-omega 0.15`, or use `--loop-cd-omega 0` to disable it. Use `--loop-cd-ref previous` for the preceding Core exit and `--no-loop-cd-rms-match` to disable per-stream RMS matching. Use `--num-passes 3` for three passes, `--no-pi-enabled` for the loop-only policy, or `--num-passes 1 --no-pi-enabled` for the stock control. Export each policy into its own directory. For Pi alone, this command also writes a standard MLX-LM adapter targeting Q/K/V/O at physical layers 15, 19, 23, 27 and 31.
+The `init_lp_0000` joint checkpoint contains 46 loop bridge tensors and 40 Pi tensors. All 20 Pi B matrices are zero at initialization. Both exporters omit the inactive pairs in the commands above. The exported T=2 sidecars each have 26 tensors and the T=3 sidecars each have 36. A checkpoint with 20 nonzero Pi pairs adds 40 tensors at either depth with this bridge. [Measured file sizes](../research/astra_mlx_optimization.md#dry-run-with-the-v42-pi-checkpoint)
+
+For native MLX, omit policy flags to preserve the profile, or export each variation to its own directory. `--loop-cd-omega 0.15` sets the guidance strength and `--loop-cd-omega 0` disables it. `--loop-cd-ref previous` selects the preceding Core exit. `--no-loop-cd-rms-match` disables RMS matching. Use `--no-pi-enabled` for a loop-only policy or `--num-passes 1 --no-pi-enabled` for the stock control with this profile. For Pi alone, this command also writes a standard MLX-LM adapter.
 
 ```bash
 python -m mlx_qwen4_loop.export_mlx \
   --profile "$profile" --pi-only --out-dir qwen4-pi-t1
 ```
 
-## 2. Install the Mac runtime
+## Option A with MLX and Unsloth Dynamic v3.1
 
-On an Apple Silicon Mac with Python 3.12 and Git, open a terminal in this repository. The commands below run the serving module directly from the checkout. The pinned MLX-LM revision provides the QSA and Gated DeltaNet layers and their cache implementations. [MLX-LM source](https://github.com/ml-explore/mlx-lm/tree/3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca/mlx_lm/models/qwen4_exp)
+### Install the Mac runtime
+
+On an Apple Silicon Mac with macOS 14.0 or later, arm64 Python 3.12 and Git, open a terminal in this repository. The commands below run the serving module directly from the checkout. The pinned MLX-LM revision provides the QSA and Gated DeltaNet layers and their cache implementations. [MLX 0.32.5 wheels](https://pypi.org/project/mlx/0.32.5/#files) · [MLX-LM source](https://github.com/ml-explore/mlx-lm/tree/3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca/mlx_lm/models/qwen4_exp)
 
 ```bash
 python3.12 -m venv .venv-mlx
@@ -34,13 +43,13 @@ python -m pip install 'mlx==0.32.5' 'safetensors>=0.8.0' ml-dtypes huggingface-h
   'mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca'
 ```
 
-## 3. Start the server
+### Start the server
 
-Set `--sidecar` to the exported directory on the Mac. The first launch downloads the pinned shards containing text weights and the official tokenizer. Later launches reuse the Hugging Face cache.
+From the repository root on the Mac, start the three-pass server. For two passes set `--sidecar` to `release/mlx/default_t2`. The sidecar fixes the loop depth, Pi weights and guidance settings. You can change reasoning effort per request. The first launch downloads the pinned text shards and the official tokenizer. Later launches reuse the Hugging Face cache.
 
 ```bash
 python -m mlx_qwen4_loop.serve_mlx \
-  --preset unsloth-dynamic --sidecar /path/to/qwen4-pi-t2 --metrics
+  --preset unsloth-dynamic --sidecar release/mlx/default_t3 --metrics
 ```
 
 Unsloth Dynamic v3.1 keeps the token embeddings, output head, Gated DeltaNet (GDN) and QSA projections, and shared experts at 8 bits. The routed experts use 4-bit gate and up projections and 5-bit down projections. That mix keeps the decoder at 20.94 GiB while preserving 8-bit precision at the attention and shared-expert sites the adapters update. MLX multiplies the packed weights directly. The server uses the exported BF16 LoRA factors to compute each delta in FP32 and adds it to the projection output. [Unsloth quantization config](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit/blob/a24adf00bacd9ff46c46471bc98c6985fca48b9d/config.json)
@@ -66,7 +75,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"qwen4-loop-pi","messages":[{"role":"user","content":"Print hello in Python."}],"stream":true,"reasoning_effort":"off","max_tokens":128}'
 ```
 
-## 4. Connect Pi
+### Connect Pi
 
 Install Pi 1.8.0 with Node 22.19 or newer. From the repository root, print the provider block matching the server. If you changed `--port`, `--model-id`, `--context` or `--max-tokens`, pass the same options to `--print-pi-config`.
 
@@ -132,15 +141,48 @@ pi --model qwen4-mlx/qwen4-loop-pi --thinking low
 
 Pi uses its `openai-completions` provider. Select `off`, `low`, `high` or `xhigh` with `/thinking`. Reasoning arrives in `reasoning_content`. Completed native tool calls arrive as OpenAI `tool_calls` with IDs that Pi can return on the next turn. To check the round trip in your project, ask Pi to use its read tool on a file and quote its first line.
 
-## 5. Measure a cold and warm turn
+### Measure a cold and warm turn
 
 Run the following command with the same preset and sidecar you serve. It generates 32 greedy tokens for each of three trials using a fixed conversation, then checks the raw first-token logits byte for byte and compares all greedy tokens on the two follow-ups. Use `--benchmark-tokens` to change the output length.
 
 ```bash
 python -m mlx_qwen4_loop.serve_mlx --preset unsloth-dynamic \
-  --sidecar /path/to/qwen4-pi-t2 --benchmark
+  --sidecar release/mlx/default_t3 --benchmark
 ```
 
 The benchmark prints the selected configuration, a JSON line per trial and the parity result. Each trial reports newly processed prompt tokens per second, decode tokens per second after the first token, time to first token, cached tokens and the fraction of requests with a prefix hit. `peak_metal_gib` measures peak active MLX memory on Metal. `peak_process_rss_gib` includes resident CPU pages. Both are process high-water marks and can overlap. Use `--metrics` to log the same fields while serving Pi. Streaming clients requesting usage also get `usage.prompt_tokens_details.cached_tokens`.
 
 The server decodes one request at a time and retains one input prefix through its last complete message. Reuse requires every token in that prefix to match. A tool-schema edit or an earlier history edit that changes the prefix starts a cold prefill. Replayed assistant output after the saved boundary is processed again. Use `--no-prefix-cache` to measure independent requests and `--no-fuse-projections` to compare separate projections.
+
+In the Linux CPU test, Pi 1.8.0 read a file in a scripted tool call and reused **810 of 858 follow-up tokens (94.4%)**. On a reduced mixed-precision decoder, warm and cold replay produced byte-identical continuation logits at T=2 and T=3. The percentage depends on the conversation. Use the benchmark above to measure throughput and peak memory on your Mac.
+
+With a nonzero guidance strength and a v2 profile that sets `loop_cd_guard_tool_calls` to `true`, MLX switches guidance off when it consumes the reserved `<tool_call>` token. Guidance resumes when it consumes `</tool_call>`. Planning and prose use the configured strength. The server restores this state when it reuses a prompt prefix. With `loop_cd_rms_mode="per_stream"`, RMS matching operates on each of the four hidden streams. A positive `loop_cd_outlier_thresh` preserves values whose magnitude exceeds that multiple of the stream RMS and excludes them from matching. The initialization profile disables the guard and sets omega and the threshold to zero.
+
+## Option B with sushi Cooler Packs
+
+Use an Apple Silicon M1 or newer running macOS 26.2 or later. The upstream Qwen4-35B-A3B STQ pack at 4 bits per weight supports Macs with at least 32 GB. The native Cooler engine takes its own base pack and the `sushi/` sidecar. The following build pins the revision with the v4.2 delta-RMS equations and fetches Zig 0.17.1. It requires Homebrew, a macOS SDK of at least 26.2 and Xcode’s Metal Toolchain. [Pinned build instructions](https://github.com/beamivalice/sushi/blob/38f5b8183fead6e43b9b3bd029203da238fcf72b/CONTRIBUTING.md) · [Hardware and pack requirements](https://github.com/beamivalice/sushi/blob/38f5b8183fead6e43b9b3bd029203da238fcf72b/README.md)
+
+```bash
+git clone https://github.com/beamivalice/sushi.git sushi-v42
+(
+  set -e
+  cd sushi-v42
+  git checkout --detach 38f5b8183fead6e43b9b3bd029203da238fcf72b
+  git submodule update --init
+  brew bundle install --file=Brewfile
+  ./scripts/fetch-zig.sh
+  ./scripts/build-mlx.sh
+  ./.zig-toolchain/zig build -Doptimize=ReleaseFast
+)
+export PATH="$PWD/sushi-v42/zig-out/bin:$PATH"
+```
+
+With that build’s `sushi` on your `PATH`, run these commands from the directory containing `release/` on the Mac.
+
+```bash
+sushi pull qwen4-35b-a3b
+sushi serve --model "$HOME/.sushi/models/beamster/Qwen4-35B-A3B-Sushi-STQ-4bpw" \
+  --loop "$PWD/release/sushi/default_t3" --loop-depth 3 --loopcd-omega 0
+```
+
+For T=2, use `release/sushi/default_t2` and `--loop-depth 2` together. The exporter folds the 46-tensor source bridge for each depth. For a trained `final_pass_only` policy, sushi reads the Pi pairs directly at the final Core pass and at Coda layer 31. The pinned Zig loader opened both initialization exports on Linux. An export that kept the zero Pi pairs verified all 20 rank-32 placements. This release uses omega zero for Cooler. Use Option A for tool-call-guarded guidance or a policy with active first-pass Pi updates. End-to-end Metal speed and peak memory for these sidecars still need a Mac measurement. [Cooler launch examples](https://github.com/beamivalice/sushi/blob/38f5b8183fead6e43b9b3bd029203da238fcf72b/docs/usage.md) · [CPU verification](../research/astra_mlx_optimization.md#dry-run-with-the-v42-pi-checkpoint)

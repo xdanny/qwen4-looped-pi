@@ -533,14 +533,19 @@ def assert_exact_turn_reuse(loop, monkeypatch):
     trace = Trace()
     runner = MLXGenerator(trace, {1}, 64, 4)
     settings = _sampling({"temperature": 0.0, "presence_penalty": 0.8, "frequency_penalty": 0.4}, "off")
-    first = [2, 3, 5, 7, 9, 1, 4, 6]
+    # For guarded models using (5, 9), the saved boundary is inside the span.
+    # The suffix closes it before cancellation rolls the bank back.
+    first = [2, 3, 5, 7, 8, 1, 4, 9]
     followup = first + [3, 1, 9, 10, 1, 4, 6]
     # Cancel during decode. Only the completed input boundary should become reusable.
     partial = runner(first, 9, settings)
     next(partial)
     partial.close()
     assert runner.cache.tokens == tuple(first[:6])
-    for prompt, hit in ((followup, 6), (followup, 13), (first, 0), ([2, 3, 8, 7, 9, 1, 4, 6], 0)):
+    if getattr(loop, "guarded", False):
+        assert runner.cache.bank[0][-1].item() is False
+    edited = [*first[:2], 8, *first[3:]]
+    for prompt, hit in ((followup, 6), (followup, 13), (first, 0), (edited, 0)):
         trace.single_logits.clear()
         warm_tokens = list(runner(prompt, 3, settings))
         warm_logits = trace.single_logits[-4:]
@@ -1021,6 +1026,27 @@ def test_v2_cd_axes_outliers_and_tool_scope(mode, matched, threshold):
     print(f"{mode=} {matched=} {threshold=} MLX CD max_abs={np.abs(np_mx - expected.numpy()).max():.9g}")
 
 
+def test_v2_tool_span_mask_matches_vllm_across_prefill_and_decode():
+    mx = pytest.importorskip("mlx.core")
+    from mlx_lm.models.cache import ArraysCache
+    from mlx_qwen4_loop.looped_qwen4_mlx import tool_span_mask
+    from vllm_qwen4_loop.worker_ext import TOOL_CLOSE, TOOL_OPEN, packed_tool_mask
+
+    rows = torch.tensor([[2, TOOL_OPEN, 3, 4, TOOL_CLOSE, TOOL_OPEN, TOOL_CLOSE, 5],
+                         [TOOL_CLOSE, 2, TOOL_OPEN, TOOL_OPEN, 3, 4, 5, TOOL_CLOSE]])
+    batch, length = rows.shape
+    expected = packed_tool_mask(rows.flatten(), torch.arange(batch + 1) * length, rows,
+                                torch.arange(batch), torch.zeros(batch, dtype=torch.long)).reshape_as(rows)
+    ids = mx.array(rows.numpy())
+    delimiters = (TOOL_OPEN, TOOL_CLOSE)
+    np.testing.assert_array_equal(tool_span_mask(ids, None, delimiters), expected.numpy())
+    cache = ArraysCache(1)
+    for start, stop in ((0, 3), (3, 4), (4, 5), (5, 7), (7, 8)):
+        mask = tool_span_mask(ids[:, start:stop], cache, delimiters)
+        np.testing.assert_array_equal(mask, expected[:, start:stop].numpy())
+        np.testing.assert_array_equal(cache[-1], expected[:, stop - 1:stop].numpy())
+
+
 def test_compact_v2_prunes_constituents_after_cast_and_authenticates_coverage(tmp_path, monkeypatch):
     from test_vllm_plugin_logic import tiny_v2
     from mlx_qwen4_loop import FORMAT_V2, POLICY_FIELDS_V2
@@ -1118,8 +1144,8 @@ def test_published_step40_fp32_native_bridges(tmp_path):
     assert maximum_torch < 2e-6 and maximum_mlx < 2e-6
 
 
-@pytest.mark.parametrize("T,control", [(1, False), (1, True), (2, False), (3, False)])
-def test_v2_unsloth_normal_load_and_exact_turn_reuse(unsloth_checkpoint, tmp_path, monkeypatch, T, control):
+@pytest.fixture
+def load_v2_unsloth(unsloth_checkpoint, tmp_path, monkeypatch):
     mx = pytest.importorskip("mlx.core")
     from mlx_qwen4_loop import MAC_PRESETS, looped_qwen4_mlx as runtime
     from vllm_qwen4_loop import SCHEMA_V2, layers as l
@@ -1141,20 +1167,84 @@ def test_v2_unsloth_normal_load_and_exact_turn_reuse(unsloth_checkpoint, tmp_pat
     for site in l.SHARED:
         key = f"loop.core_lora.12.{site}"
         monkeypatch.setitem(l.SHARED, site, (legacy[key + ".B"].shape[0], legacy[key + ".A"].shape[1]))
-    policy = Policy(T, not control, .15, schema_version=SCHEMA_V2, control_t1=control,
-                    gate_lora_rank=1, coda_gate_lora_rank=1, coda_lora_layers=4,
-                    entry_rank=4, mixer_rank=4, pi_lora_rank=3, pi_lora_alpha=6.,
-                    loop_cd_guard_tool_calls=True, loop_lora_alpha=1., loop_cd_outlier_thresh=8.)
-    gen = torch.Generator().manual_seed(222)
-    raw = {k: torch.randn(shape, generator=gen) * .03 for k, shape in l.expected_shapes(policy).items()}
-    meta = export_bundle(raw, policy, tmp_path, {}, strip_zero_loras=True)
-    model = runtime.load_model(MAC_PRESETS["unsloth-dynamic"], tmp_path, tool_delimiters=(5, 9))
+
+    def load(T, control=False, ref="first"):
+        policy = Policy(T, not control, .15, schema_version=SCHEMA_V2, control_t1=control,
+                        gate_lora_rank=1, coda_gate_lora_rank=1, coda_lora_layers=4,
+                        entry_rank=4, mixer_rank=4, pi_lora_rank=3, pi_lora_alpha=6.,
+                        loop_cd_ref=ref, loop_cd_guard_tool_calls=True, loop_lora_alpha=1., loop_cd_outlier_thresh=8.)
+        gen = torch.Generator().manual_seed(222)
+        raw = {k: torch.randn(shape, generator=gen) * .03 for k, shape in l.expected_shapes(policy).items()}
+        meta = export_bundle(raw, policy, tmp_path, {}, strip_zero_loras=True)
+        model = runtime.load_model(MAC_PRESETS["unsloth-dynamic"], tmp_path, tool_delimiters=(5, 9))
+        return model, source, meta, mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
+
+    return load
+
+
+@pytest.mark.parametrize("T,control", [(1, False), (1, True), (2, False), (3, False)])
+def test_v2_unsloth_normal_load_and_exact_turn_reuse(load_v2_unsloth, monkeypatch, T, control):
+    import mlx.core as mx
+    from mlx_qwen4_loop import looped_qwen4_mlx as runtime
+
+    model, source, meta, weights = load_v2_unsloth(T, control)
     assert isinstance(model, runtime.LoopedQwen4MLX) and len(model.make_cache()) == 40 + (T-1)*16
     assert model.base.lm_head.bits == 8
     pi = {r["visit"] for r in meta["present_sites"] if "pi" in r["ranks"]}
     assert pi == (set() if control else {i+(T-1)*16 for i in PI_LAYERS})
-    weights = mx.load(str(tmp_path / "loop_adapter_mlx.safetensors"))
     plain = runtime.LoopedQwen4MLX(source, meta, weights, tool_delimiters=(5, 9))
     ids = mx.array([[2, 5, 4, 9, 3]])
     assert mx.array_equal(model(ids, cache=model.make_cache()), plain(ids, cache=plain.make_cache())).item()
     assert_exact_turn_reuse(model, monkeypatch)
+
+
+@pytest.mark.parametrize("T,ref", [(2, "first"), (3, "previous")])
+def test_v2_generated_tool_calls_match_fixed_omega_logits(load_v2_unsloth, monkeypatch, T, ref):
+    import mlx.core as mx
+    from mlx_qwen4_loop import generation, looped_qwen4_mlx as runtime
+    from mlx_qwen4_loop.serve_mlx import _sampling
+
+    model, _, meta, weights = load_v2_unsloth(T, ref=ref)
+    opening, closing = model.tool_delimiters
+    # Each flag describes the prediction following that sampled token.
+    scripted = [(4, True), (opening, False), (6, False), (closing, True),
+                (opening, False), (closing, True), (7, True)]
+    reply = [token for token, _ in scripted]
+    samples = iter(reply)
+    monkeypatch.setattr(generation, "make_sampler", lambda **_: lambda _: mx.array([next(samples, 1)]))
+    logits = []
+
+    class Trace:
+        make_cache = staticmethod(model.make_cache)
+
+        def __call__(self, ids, cache):
+            output = model(ids, cache=cache)
+            logits.append(output.view(mx.uint8))
+            return output
+
+    runner = generation.MLXGenerator(Trace(), {1}, 64, 4)
+    assert list(runner([2, 1, 3], len(reply), _sampling({"temperature": 0.0}, "off"))) == reply
+
+    # Replay identical forwards, choosing the fixed policy by hand for every sampled token.
+    guided = runtime.LoopedQwen4MLX(model.base, meta | {"loop_cd_guard_tool_calls": False}, weights,
+                                    fuse_projections=True)
+    unguided = runtime.LoopedQwen4MLX(model.base, meta | {"loop_cd_omega": 0.0}, weights, fuse_projections=True)
+    bank = guided.make_cache()
+    normal_slots = len(model.base.make_cache()[0].cache)
+    assert len(bank[0].cache) == len(unguided.make_cache()[0].cache) == normal_slots
+    assert len(runner.cache.bank[0].cache) == normal_slots + 1
+    monkeypatch.setattr(runtime, "tool_span_mask", lambda *_: pytest.fail("Inactive guard scanned tokens"))
+    apply_cd = runtime.loop_cd_hidden
+    cd_calls = []
+
+    def checked_cd(final, reference, omega, *args):
+        cd_calls.append(omega)
+        return apply_cd(final, reference, omega, *args)
+
+    monkeypatch.setattr(runtime, "loop_cd_hidden", checked_cd)
+    steps = [([2, 1], True), ([3], True), *[([token], active) for token, active in scripted]]
+    for (ids, active), actual in zip(steps, logits, strict=True):
+        policy = guided if active else unguided
+        expected = policy(mx.array([ids]), cache=bank)
+        assert mx.array_equal(actual, expected.view(mx.uint8)).item(), ids
+    assert cd_calls == [meta["loop_cd_omega"] for _, active in steps if active]

@@ -39,6 +39,32 @@ def test_pure_titus_and_final_pass_pi_are_representable(tmp_path, monkeypatch, T
             assert not any(key.startswith("pass.1.layers.") for key in weights)
 
 
+@pytest.mark.parametrize("T,bridge_count", [(2, 26), (3, 36)])
+def test_initial_zero_pi_prunes_only_inactive_pairs(tmp_path, monkeypatch, T, bridge_count):
+    policy, raw = tiny_v2(monkeypatch, num_passes=T)
+    for key, tensor in raw.items():
+        if key.startswith("pi.") and key.endswith(".B"):
+            tensor.zero_()
+
+    compact, full = tmp_path / "compact", tmp_path / "full"
+    for path, strip in ((compact, True), (full, False)):
+        export_sushi_bundle(raw, policy, path, source_ckpt="init", strip_zero_loras=strip)
+        meta = validate_sushi_bundle(path)
+        assert meta["tensor_count"] == bridge_count + (0 if strip else 40)
+        assert meta["coda_lora_layers"] == (0 if strip else 4)
+
+    stripped, unstripped = load_file(compact / WEIGHTS), load_file(full / WEIGHTS)
+    for key, tensor in stripped.items():
+        assert torch.equal(tensor, unstripped[key])
+    for lid in PI_LAYERS:
+        scope = "coda" if lid == 31 else f"pass.{T - 1}"
+        for proj in QSA:
+            stem = f"{scope}.layers.{lid}.self_attn.{proj}"
+            assert stem + ".a_t" not in stripped and stem + ".b_eff_t" not in stripped
+            assert torch.equal(unstripped[stem + ".a_t"], raw[f"pi.lora.{lid}.{proj}.A"].T.bfloat16())
+            assert torch.count_nonzero(unstripped[stem + ".b_eff_t"]) == 0
+
+
 def test_router_horizon_and_joint_lora_scaling(tmp_path, monkeypatch):
     p, raw = tiny_v2(monkeypatch, loop_lora_rank=2, gate_lora_rank=1, coda_lora_layers=8,
                      coda_lora_rank=2, coda_gate_lora_rank=1, loop_lora_alpha=3.0, loop_cd_ref="previous")

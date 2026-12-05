@@ -153,13 +153,19 @@ def loop_cd_hidden(final, reference, omega, rms_match, rms_mode="per_stream", ou
 
 
 def tool_span_mask(ids, cache, delimiters):
-    # The extra GDN cache slot is snapshotted/restored at the exact same prefix boundary as the trunk.
-    offset = mx.arange(1, ids.shape[1] + 1)
-    opened = mx.cummax(mx.where(ids == delimiters[0], offset, 0), axis=1)
-    closed = mx.cummax(mx.where(ids == delimiters[1], offset, 0), axis=1)
-    prior = cache[-1] if cache is not None else None
-    mask = mx.where(opened == closed, mx.ones_like(ids, dtype=mx.bool_) if prior is None else prior, closed > opened)
+    """Whether to guide the next prediction after consuming each input token."""
+    opening, closing = delimiters
+    outside = True if cache is None or cache[-1] is None else cache[-1]
+    if ids.shape[1] == 1:
+        # Decode needs only the new token and the preceding state, both on device.
+        mask = (ids != opening) & ((ids == closing) | outside)
+    else:
+        offset = mx.arange(1, ids.shape[1] + 1)
+        opened = mx.cummax(mx.where(ids == opening, offset, 0), axis=1)
+        closed = mx.cummax(mx.where(ids == closing, offset, 0), axis=1)
+        mask = mx.where(opened == closed, outside, closed > opened)
     if cache is not None:
+        # TurnCache restores this slot along with the first GDN layer's recurrent state.
         cache[-1] = mask[:, -1:]
     return mask
 
@@ -193,7 +199,9 @@ class LoopedQwen4MLX(nn.Module):
         self.meta = meta
         self.T = meta["T"]
         self.tool_delimiters = tool_delimiters
-        self.guarded = meta.get("loop_cd_guard_tool_calls", False) and self.T > 1
+        self.cd_omega = meta["loop_cd_omega"] if self.T > 1 else 0.0
+        self.guarded = self.cd_omega != 0.0 and meta.get("loop_cd_guard_tool_calls", False)
+        self.cd_uses_first = self.cd_omega != 0.0 and meta["loop_cd_ref"] == "first"
         self.anchor_only = meta.get("anchor_only", False)
         self.tap_source = meta.get("mixer_source", "layer_tap") == "layer_tap"
         self.mixer_layers = tuple(meta.get("mixer_layers", TAPS))
@@ -253,7 +261,7 @@ class LoopedQwen4MLX(nn.Module):
                         anchor = h
                     else:
                         previous_exit = h
-                        if p == 2:
+                        if p == 2 and self.cd_uses_first:
                             first = h
                         previous, taps = taps, {}
                         h = anchor if self.anchor_only else self.entries[str(p)](anchor, h)
@@ -262,9 +270,9 @@ class LoopedQwen4MLX(nn.Module):
                         taps[i] = h
                     if p > 1:
                         h = self.mixers[f"{p}_{i}"](h, previous[i] if self.tap_source else previous_exit)
-                elif i == 28:
-                    ref = first if self.meta["loop_cd_ref"] == "first" else previous_exit
-                    h = loop_cd_hidden(h, ref, self.meta["loop_cd_omega"], self.meta["loop_cd_rms_match"],
+                elif i == 28 and self.cd_omega:
+                    ref = first if self.cd_uses_first else previous_exit
+                    h = loop_cd_hidden(h, ref, self.cd_omega, self.meta["loop_cd_rms_match"],
                                        self.meta.get("loop_cd_rms_mode", "per_stream"),
                                        self.meta.get("loop_cd_outlier_thresh", 0.0), token_mask)
             h = self.layers[v](h, mask=mask, conv_mask=conv, cache=cache[v], ids=inputs)

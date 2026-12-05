@@ -420,6 +420,10 @@ def collect_rlvr_block(
             audits = [auditor.screen(path) for _, path in rep_outcomes]
             if not all(a.get("admitted") for a in audits):
                 discarded_infra.append(rel_paths)
+                # Quarantine audit-rejected tasks in scheduler so they never stall cursor 0
+                st = scheduler.tasks.setdefault(tid, {"attempts": 0, "solves": 0, "blocks_seen": 0, "consecutive_all_solved": 0, "consecutive_all_failed": 0, "retired": False, "quarantine_until_block": 0, "last_block": block_idx, "last_outcome": "audit_rejected", "borderline": False})
+                st["retired"] = True
+                st["last_outcome"] = "audit_rejected"
                 group_records.append(
                     dict(task_id=tid, language=row.get("language"), outcome="audit_rejected", rewards=[r["reward"] for r, _ in rep_outcomes])
                 )

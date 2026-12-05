@@ -165,7 +165,7 @@ def run_colab_update(
     if not attach:
         launch = f"""
 import subprocess, time
-subprocess.run("pkill -f '[c]olab_stage2_rlvr_update.py' || true; sleep 2; rm -rf {remote_out} && mkdir -p /content/runs/rlvr", shell=True)
+subprocess.run("pkill -f '[c]olab_stage2_rlvr_update.py' || true; sleep 2; rm -rf {remote_out} && mkdir -p $(dirname {remote_out})", shell=True)
 cmd = (
     "nohup env PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True "
     "python3 -u /content/qwen4_looped_pi/scripts/colab_stage2_rlvr_update.py "
@@ -223,7 +223,7 @@ if p.is_file():
     print("STATS_JSON:" + p.read_text().strip(), flush=True)
 else:
     print("LOG_TAIL:" + open("{log_path}").read()[-1500:], flush=True)
-subprocess.run("tar -czf /content/lp-{iter_idx:04d}.tar.gz -C /content/runs/rlvr lp-{iter_idx:04d}", shell=True, check=True)
+subprocess.run("tar -czf /content/lp-{iter_idx:04d}.tar.gz -C $(dirname {remote_out}) lp-{iter_idx:04d}", shell=True, check=True)
 """,
                 timeout=60,
             )
@@ -258,12 +258,19 @@ def main() -> None:
     ap.add_argument("--loop-lr-end", type=float, default=8.0e-7)
     ap.add_argument("--eval-every", type=int, default=3)
     ap.add_argument("--min-balance-cu", type=float, default=360.0)
+    ap.add_argument("--min-mixed-groups", type=int, default=2)
+    ap.add_argument("--run-subdir", default="rlvr")
+    ap.add_argument("--scheduler-state", default="results/rlvr/scheduler_state.json")
     ap.add_argument("--attach-first-update", action="store_true")
     args = ap.parse_args()
 
     remote_snap = args.init_remote_snapshot
     local_snap = Path(args.init_local_snapshot)
-    history_path = ROOT / "results/rlvr/iterations_history.json"
+    run_local = ROOT / "results" / args.run_subdir
+    ckpt_local = ROOT / "checkpoints" / args.run_subdir
+    run_local.mkdir(parents=True, exist_ok=True)
+    ckpt_local.mkdir(parents=True, exist_ok=True)
+    history_path = run_local / "iterations_history.json"
     history = json.loads(history_path.read_text()) if history_path.is_file() else []
     live_conn: tuple[str, dict] | None = None
 
@@ -275,19 +282,19 @@ def main() -> None:
             break
 
         # 1-2. Start vLLM + collect block (skip if attaching to already-running update)
-        block_dir = ROOT / f"results/rlvr/block_{it:04d}"
-        archive = ROOT / f"results/rlvr/block_{it:04d}.tar.gz"
+        block_dir = run_local / f"block_{it:04d}"
+        archive = run_local / f"block_{it:04d}.tar.gz"
         attach_now = args.attach_first_update and (it == args.start_iter)
         if attach_now:
             batch_meta = json.loads((block_dir / "batch.json").read_text())
-            remote_batch = f"/content/block_{it:04d}.tar.gz"
+            remote_batch = f"/content/{args.run_subdir}_block_{it:04d}.tar.gz"
         else:
             if live_conn is not None and live_conn[0] == remote_snap:
                 conn = live_conn[1]
                 served_name = conn["model"]
                 print(f"[loop] Reusing already-warm vLLM server ({served_name})", flush=True)
             else:
-                served_name = f"qwen4-lp-{it-1:04d}-t2"
+                served_name = f"qwen4-{args.run_subdir}-{it-1:04d}-t2"
                 conn = start_vllm_loop(args.session, f"{remote_snap}/profile.json", served_name)
             live_conn = None
             upstream = conn["tunnel_url"] + "/v1"
@@ -316,8 +323,8 @@ def main() -> None:
                 "--workers", str(args.workers),
                 "--qualified-ids", args.qualified_ids,
                 "--receipts-dir", "results/qualified_train_receipts.json",
-                "--scheduler-state", "results/rlvr/scheduler_state.json",
-                "--seed", str(1000 + it * 17),
+                "--scheduler-state", args.scheduler_state,
+                "--seed", str(2000 + it * 17),
                 "--out-dir", str(block_dir),
                 "--archive", str(archive),
             ]
@@ -327,31 +334,41 @@ def main() -> None:
                 raise RuntimeError(f"Rollout collection failed for block {it} (rc={rc})")
             batch_meta = json.loads((block_dir / "batch.json").read_text())
             print(f"[loop] Block {it} stats:", json.dumps(batch_meta.get("stats")), flush=True)
+            if batch_meta.get("stats", {}).get("mixed_groups", 0) < args.min_mixed_groups:
+                print(
+                    f"[loop] SKIP UPDATE {it}: mixed_groups={batch_meta['stats'].get('mixed_groups')} < {args.min_mixed_groups} "
+                    "(preserving policy & warm server!)",
+                    flush=True,
+                )
+                live_conn = (remote_snap, conn)
+                continue
 
-            remote_batch = f"/content/block_{it:04d}.tar.gz"
+            remote_batch = f"/content/{args.run_subdir}_block_{it:04d}.tar.gz"
             colab_upload_retry(args.session, archive, remote_batch)
             stop_vllm(args.session)
         pi_lr = cosine_lr(it, args.total_iters, args.pi_lr_start, args.pi_lr_end)
         loop_lr = cosine_lr(it, args.total_iters, args.loop_lr_start, args.loop_lr_end)
-        remote_out = f"/content/runs/rlvr/lp-{it:04d}"
+        remote_out = f"/content/runs/{args.run_subdir}/lp-{it:04d}"
+        opt_state = f"/content/runs/{args.run_subdir}/opt_lp.pt"
         stats = run_colab_update(
-            args.session, it, remote_batch, remote_snap, remote_out, pi_lr, loop_lr, attach=attach_now
+            args.session, it, remote_batch, remote_snap, remote_out, pi_lr, loop_lr,
+            opt_state=opt_state, attach=attach_now,
         )
 
         # 4. Download updated checkpoint locally
-        local_tar = ROOT / f"checkpoints/rlvr/lp-{it:04d}.tar.gz"
+        local_tar = ckpt_local / f"lp-{it:04d}.tar.gz"
         colab_download_retry(args.session, f"/content/lp-{it:04d}.tar.gz", local_tar)
-        subprocess.run(["tar", "-xzf", str(local_tar), "-C", str(ROOT / "checkpoints/rlvr")], check=True)
-        local_snap = ROOT / f"checkpoints/rlvr/lp-{it:04d}"
+        subprocess.run(["tar", "-xzf", str(local_tar), "-C", str(ckpt_local)], check=True)
+        local_snap = ckpt_local / f"lp-{it:04d}"
         remote_snap = remote_out
 
         # 5. Optional periodic external_dev_8 checkpoint evaluation
         eval_summary = None
         if args.eval_every > 0 and (it % args.eval_every == 0 or it == args.end_iter):
-            eval_served = f"qwen4-lp-{it:04d}-t2"
+            eval_served = f"qwen4-{args.run_subdir}-{it:04d}-t2"
             econn = start_vllm_loop(args.session, f"{remote_snap}/profile.json", eval_served)
             live_conn = (remote_snap, econn)
-            eval_out = ROOT / f"results/rlvr/eval_ext8_lp_{it:04d}"
+            eval_out = run_local / f"eval_ext8_lp_{it:04d}"
             eval_cmd = [
                 PY,
                 str(ROOT / "scripts/run_split_eval.py"),

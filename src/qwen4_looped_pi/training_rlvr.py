@@ -114,7 +114,7 @@ def shaped_reward(episode, efficiency_shaping=False):
     out_tok = episode["output_tokens"]
     peak_ctx = _peak_context_tokens(episode)
     ops_bonus = 0.12 * max(0.0, min(1.0, 1.0 - ops / 40.0))
-    out_pen = 0.08 * min(1.0, out_tok / cap)
+    out_pen = 0.02 * min(1.0, out_tok / cap)
     ctx_pen = 0.08 * min(1.0, max(0.0, peak_ctx - 20000.0) / 45536.0)
     return float(s) * (1.0 + ops_bonus - out_pen - ctx_pen)
 

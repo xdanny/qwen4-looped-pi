@@ -505,14 +505,14 @@ def test_verifier_gated_efficiency_shaping_and_floor_clamped_advantages():
             "samples": [{"usage": {"prompt_tokens": peak_ctx}}],
         }
 
-    # Exact Neon formula checks + strict dominance guarantee (0.0 for fails, [0.84, 1.12] for solves).
+    # Exact Neon formula checks + strict dominance guarantee (0.0 for fails, [0.90, 1.12] for solves).
     assert shaped_reward(ep(0, 1, 10, 1000), True) == 0.0
     assert shaped_reward(ep(1, 0, 0, 10000), True) == pytest.approx(1.12, abs=1e-12)
-    assert shaped_reward(ep(1, 40, 12288, 65536), True) == pytest.approx(0.84, abs=1e-12)
-    assert shaped_reward(ep(1, 64, 20000, 90000), True) == pytest.approx(0.84, abs=1e-12)
+    assert shaped_reward(ep(1, 40, 12288, 65536), True) == pytest.approx(0.90, abs=1e-12)
+    assert shaped_reward(ep(1, 64, 20000, 90000), True) == pytest.approx(0.90, abs=1e-12)
     mid_r = shaped_reward(ep(1, 20, 6144, 42768), True)
-    # 1.0 + 0.12*(1 - 20/40) - 0.08*(0.5) - 0.08*(22768/45536) = 1.0 + 0.06 - 0.04 - 0.04 = 0.98
-    assert mid_r == pytest.approx(0.98, abs=1e-12)
+    # 1.0 + 0.12*(1 - 20/40) - 0.02*(0.5) - 0.08*(22768/45536) = 1.0 + 0.06 - 0.01 - 0.04 = 1.01
+    assert mid_r == pytest.approx(1.01, abs=1e-12)
 
     # All-failed group -> exact zeros.
     assert torch.equal(

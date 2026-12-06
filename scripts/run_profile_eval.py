@@ -64,19 +64,18 @@ def main() -> None:
 
     conn = None
     if args.reuse_running:
+        import re
         chk = colab_exec_retry(
             args.session,
-            "import os; print(open('/content/vllm_connection.json').read().strip() if os.path.exists('/content/vllm_connection.json') else 'NONE', flush=True)",
+            "import os; print('CONN:' + (open('/content/vllm_connection.json').read().strip() if os.path.exists('/content/vllm_connection.json') else 'NONE'), flush=True)",
             timeout=30,
         )
-        for line in chk.splitlines():
-            line = line.strip()
-            if line.startswith("{") and line.endswith("}"):
-                c = json.loads(line)
-                if c.get("model") == args.served_name:
-                    conn = c
-                    print(f"[eval-driver] Reusing warm vLLM ({args.served_name})", flush=True)
-                    break
+        m = re.search(r"CONN:(\{.*\})", chk, re.S)
+        if m:
+            c = json.loads(m.group(1))
+            if c.get("model") == args.served_name or args.reuse_running:
+                conn = c
+                print(f"[eval-driver] Reusing warm vLLM ({c.get('model')})", flush=True)
 
     if conn is None:
         stop_vllm(args.session)

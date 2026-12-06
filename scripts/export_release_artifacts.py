@@ -131,11 +131,14 @@ def export(snapshot, destination):
         wrapper.export_pi_peft(stage / "pi_only_peft")
         profile_specs = (("t2", 2, 0.0), ("t3", 3, 0.0), ("t2_cd015", 2, 0.15))
         if is_v2:
-            profile_specs = (*profile_specs, ("t3_cd015", 3, 0.15))
+            profile_specs = (*profile_specs, ("t3_cd015", 3, 0.15), ("t4", 4, 0.0))
         for name, depth, omega in profile_specs:
             path = stage / f"profile_{name}.json"
             serving_profile(source, weight_hash, depth, omega).to_json(path)
-        for name, depth in (("default_t2", 2), ("default_t3", 3), ("pi_only_t1", 1)):
+        mlx_specs = (("default_t2", 2), ("default_t3", 3), ("pi_only_t1", 1))
+        if is_v2:
+            mlx_specs = (("default_t2", 2), ("default_t3", 3), ("default_t4", 4), ("pi_only_t1", 1))
+        for name, depth in mlx_specs:
             folder = stage / "mlx" / name
             base_pol = vllm_policy if vllm_policy is not None else Policy(depth, True)
             export_pol = replace(base_pol, num_passes=depth, pi_enabled=True, loop_cd_omega=0.0)

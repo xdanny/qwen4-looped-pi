@@ -18,6 +18,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.parse
 import urllib.request
 
 t0 = time.time()
@@ -38,34 +39,18 @@ sh(
     "'transformers @ git+https://github.com/huggingface/transformers@v5.26.0'"
 )
 
-# 2. vLLM cu130 nightly + gau-nernst/vllm@qwen4-moe Python overlay
+# 2. Upstream vLLM commit wheel with Qwen4-MoE merged (937ab3837) + re-pin transformers@v5.26.0
 if sh("python3 -c 'import vllm'", check=False) != 0:
-    sh("uv pip install --system --pre vllm --extra-index-url https://wheels.vllm.ai/nightly/cu130 --index-strategy unsafe-best-match")
+    wheel_index = "https://wheels.vllm.ai/937ab3837e9b19af5e79681c800e3c2edd3920e5/vllm/"
+    html = urllib.request.urlopen(wheel_index, timeout=30).read().decode()
+    whls = [w for w in re.findall(r'href="([^"]+\.whl)"', html) if "x86_64" in w and "cu130" in w]
+    if not whls:
+        whls = [w for w in re.findall(r'href="([^"]+\.whl)"', html) if "x86_64" in w]
+    if not whls:
+        raise RuntimeError(f"No matching vLLM wheel found at {wheel_index}")
+    whl_url = urllib.parse.urljoin(wheel_index, whls[-1])
+    sh(f"uv pip install --system '{whl_url}'")
 
-try:
-    html = urllib.request.urlopen("https://wheels.vllm.ai/nightly/cu130/vllm/", timeout=20).read().decode()
-    whls = [w for w in re.findall(r'href="([^"]+\.whl)"', html) if "x86_64" in w]
-    if whls:
-        latest = whls[-1]
-        if not latest.startswith("http"):
-            latest = "https://wheels.vllm.ai/nightly/cu130/vllm/" + latest.lstrip("./")
-        sh(f"uv pip install --system --no-deps --force-reinstall '{latest}'")
-except Exception as exc:
-    print("Nightly wheel check note:", exc, flush=True)
-
-vllm_repo = pathlib.Path("/content/vllm-qwen4")
-if not vllm_repo.exists():
-    sh("git clone --depth 1 --branch qwen4-moe https://github.com/gau-nernst/vllm.git /content/vllm-qwen4")
-
-import vllm
-vp = pathlib.Path(vllm.__file__).parent
-copied = 0
-for src in (vllm_repo / "vllm").rglob("*.py"):
-    dst = vp / src.relative_to(vllm_repo / "vllm")
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dst)
-    copied += 1
-print(f">>> [{time.time()-t0:.1f}s] Synced {copied} qwen4-moe Python files into {vp}", flush=True)
 # Re-pin transformers@v5.26.0 after vLLM install (vLLM wheel pins older transformers)
 sh("uv pip install --system --no-deps --force-reinstall 'transformers @ git+https://github.com/huggingface/transformers@v5.26.0'")
 

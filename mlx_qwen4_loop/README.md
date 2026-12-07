@@ -32,24 +32,28 @@ python -m mlx_qwen4_loop.export_mlx \
 
 ## Option A with MLX and Unsloth Dynamic v3.1
 
-### Install the Mac runtime
+### Install the Mac runtime with `uv`
 
-On an Apple Silicon Mac with macOS 14.0 or later, arm64 Python 3.12 and Git, open a terminal in this repository. The commands below run the serving module directly from the checkout. The pinned MLX-LM revision provides the QSA and Gated DeltaNet layers and their cache implementations. [MLX 0.32.5 wheels](https://pypi.org/project/mlx/0.32.5/#files) · [MLX-LM source](https://github.com/ml-explore/mlx-lm/tree/3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca/mlx_lm/models/qwen4_exp)
+On an Apple Silicon Mac with macOS 14.0 or later, `uv`, and Git, open a terminal in the repository root. The commands below install the pinned MLX/MLX-LM stack (which provides QSA and Gated DeltaNet layers and their cache implementations) and download the released `T=4` sidecar from Hugging Face. [MLX 0.32.5 wheels](https://pypi.org/project/mlx/0.32.5/#files) · [MLX-LM source](https://github.com/ml-explore/mlx-lm/tree/3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca/mlx_lm/models/qwen4_exp)
 
 ```bash
-python3.12 -m venv .venv-mlx
-source .venv-mlx/bin/activate
-python -m pip install 'mlx==0.32.5' 'safetensors>=0.8.0' ml-dtypes huggingface-hub tiktoken \
+uv venv .venv-mlx --python 3.12
+uv pip install --python .venv-mlx/bin/python \
+  'mlx==0.32.5' 'safetensors>=0.8.0' ml-dtypes huggingface-hub tiktoken \
   'mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca'
+
+# Download the winning 30 MB T=4 (88-layer) sidecar (or swap default_t4 for default_t3 / default_t2)
+.venv-mlx/bin/hf download xdannys9/Qwen4-35B-A3B-looped-pi-adapted \
+  --include "mlx/default_t4/*" --local-dir ./weights
 ```
 
 ### Start the server
 
-From the repository root on the Mac, start the three-pass server. For two passes set `--sidecar` to `release/mlx/default_t2`. The sidecar fixes the loop depth, Pi weights and guidance settings. You can change reasoning effort per request. The first launch downloads the pinned text shards and the official tokenizer. Later launches reuse the Hugging Face cache.
+From the repository root on the Mac, start the four-pass (`T=4`) server (or set `--sidecar` to `./weights/mlx/default_t3` or `./weights/mlx/default_t2` for 3 or 2 passes). The sidecar fixes the loop depth, Pi weights, and guidance settings. You can change reasoning effort per request. The first launch downloads the pinned text shards and the official tokenizer; later launches reuse the Hugging Face cache.
 
 ```bash
-python -m mlx_qwen4_loop.serve_mlx \
-  --preset unsloth-dynamic --sidecar release/mlx/default_t3 --metrics
+.venv-mlx/bin/python -m mlx_qwen4_loop.serve_mlx \
+  --preset unsloth-dynamic --sidecar ./weights/mlx/default_t4 --port 8080 --metrics
 ```
 
 Unsloth Dynamic v3.1 keeps the token embeddings, output head, Gated DeltaNet (GDN) and QSA projections, and shared experts at 8 bits. The routed experts use 4-bit gate and up projections and 5-bit down projections. That mix keeps the decoder at 20.94 GiB while preserving 8-bit precision at the attention and shared-expert sites the adapters update. MLX multiplies the packed weights directly. The server uses the exported BF16 LoRA factors to compute each delta in FP32 and adds it to the projection output. [Unsloth quantization config](https://huggingface.co/unsloth/Qwen4-35B-A3B-MLX-4bit/blob/a24adf00bacd9ff46c46471bc98c6985fca48b9d/config.json)

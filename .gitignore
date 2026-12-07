@@ -16,9 +16,9 @@ jobs/
 data/
 checkpoints/
 release/
-results/
-!results/frozen_winner_manifest.json
-!results/rlvr_v42/iterations_history.json
+/results/
+!/results/frozen_winner_manifest.json
+!/results/rlvr_v42/iterations_history.json
 configs/budget_ledger.lock
 configs/budget_ledger.jsonl
 research/*.html

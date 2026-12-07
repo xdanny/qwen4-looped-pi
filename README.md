@@ -51,21 +51,59 @@ See [`docs/LEARNING_LOG.md`](docs/LEARNING_LOG.md) for the complete story — in
 - `logs/colab/`: Archived raw Colab training and vLLM boot logs.
 - `research/`: Design blueprints and Harness Hub / RLVR forensics reports.
 
-## Quickstart (Apple Silicon Mac + `pi`)
+## Quickstart
+
+### Apple Silicon Mac (`uv` + MLX + Unsloth Dynamic + `pi`)
+
+Requires macOS 14.0+, `uv`, and Git. Run from the repository root:
 
 ```bash
-pip install -e . mlx mlx-lm
-huggingface-cli download xdannys9/Qwen4-35B-A3B-looped-pi-adapted --local-dir ./weights
-python mlx_qwen4_loop/serve_mlx.py \
+git clone https://github.com/xdanny/qwen4-looped-pi.git
+cd qwen4-looped-pi
+
+# 1. Create a pinned Python 3.12 MLX environment
+uv venv .venv-mlx --python 3.12
+uv pip install --python .venv-mlx/bin/python \
+  'mlx==0.32.5' 'safetensors>=0.8.0' ml-dtypes huggingface-hub tiktoken \
+  'mlx-lm @ git+https://github.com/ml-explore/mlx-lm.git@3c5fda5c25b7a0822fbd5db7d4b9223a6f9a18ca'
+
+# 2. Download the winning 30 MB T=4 (88-layer) MLX sidecar
+.venv-mlx/bin/hf download xdannys9/Qwen4-35B-A3B-looped-pi-adapted \
+  --include "mlx/default_t4/*" --local-dir ./weights
+
+# 3. Serve locally on 32-48 GB+ Apple Silicon Macs (Unsloth Dynamic v3.1)
+.venv-mlx/bin/python -m mlx_qwen4_loop.serve_mlx \
   --preset unsloth-dynamic \
-  --adapter ./weights/mlx/default_t4 \
-  --port 8080
+  --sidecar ./weights/mlx/default_t4 \
+  --port 8080 --metrics
 ```
 
-Run `python mlx_qwen4_loop/serve_mlx.py --print-pi-config` to print the matching `~/.pi/agent/models.json` configuration.
+In a second terminal, print the matching `~/.pi/agent/models.json` provider config for `@earendil-works/pi-coding-agent@1.8.0`:
+
+```bash
+.venv-mlx/bin/python -m mlx_qwen4_loop.serve_mlx --print-pi-config
+```
+
+Switch `--sidecar` to `./weights/mlx/default_t3` or `./weights/mlx/default_t2` (downloading `--include "mlx/default_t3/*"` or `"mlx/default_t2/*"`) for lower latency, or see [`mlx_qwen4_loop/README.md`](mlx_qwen4_loop/README.md) for `beamivalice/sushi` Cooler Packs (`sushi/default_t2`, `sushi/default_t3`) and 64/128 GB Mac presets.
+
+### NVIDIA GPU (`uv` + `vllm_qwen4_loop`)
+
+```bash
+uv pip install --no-deps -e . -e ./vllm_qwen4_loop
+hf download xdannys9/Qwen4-35B-A3B-looped-pi-adapted \
+  --include "adapter.safetensors" --include "profile_t4.json" --local-dir ./weights
+
+QWEN4_LOOP_PROFILE=./weights/profile_t4.json \
+  vllm serve Qwen/Qwen4-35B-A3B-FP8 \
+  --tokenizer-mode qwen4 \
+  --hf-overrides '{"architectures":["LoopedQwen4MoeForConditionalGeneration"]}' \
+  --worker-extension-cls vllm_qwen4_loop.worker_ext.LoopedWorkerExtension \
+  --enable-auto-tool-choice --tool-call-parser qwen4 --reasoning-parser qwen4 \
+  --compilation-config '{"mode":0,"cudagraph_mode":"FULL_DECODE_ONLY"}'
+```
 
 ## Running Tests
 
 ```bash
-PYTHONPATH=src:. pytest -q
+PYTHONPATH=src:. uv run pytest -q
 ```

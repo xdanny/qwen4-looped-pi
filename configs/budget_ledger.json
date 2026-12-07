@@ -1,0 +1,75 @@
+{
+  "starting_balance_cu": 833.05,
+  "authorized_spend_cap_cu": 700.0,
+  "hard_balance_floor_cu": 133.05,
+  "phases": {
+    "phase0_hw_vllm_parity_probe": {
+      "cap_cu": 20.0,
+      "spent_cu": 6.0
+    },
+    "phase1_baseline_calibration": {
+      "cap_cu": 40.0,
+      "spent_cu": 3.45
+    },
+    "phase2_stage1_loop_sft_kl": {
+      "cap_cu": 90.0,
+      "spent_cu": 0.0
+    },
+    "phase3_stage2_pi_rlvr_joint": {
+      "cap_cu": 180.0,
+      "spent_cu": 0.0
+    },
+    "phase4_ablations_and_mlx": {
+      "cap_cu": 60.0,
+      "spent_cu": 0.0
+    },
+    "phase5_final_deepswe_eval": {
+      "cap_cu": 260.0,
+      "spent_cu": 0.0
+    },
+    "protected_reserve": {
+      "cap_cu": 50.0,
+      "spent_cu": 0.0
+    }
+  },
+  "entries": [
+    {
+      "at": "2026-12-04T11:34:54.808528+00:00",
+      "event": "reserved",
+      "session": "9caf2be87e1844e28f540e316a53e59d",
+      "phase": "phase1_baseline_calibration",
+      "policy": "acquire:qwen4-gpu",
+      "pre_balance_cu": 823.6,
+      "upper_rate": 15.0,
+      "forecast_cu": 16.5,
+      "shutdown_lag_hours": 0.1
+    },
+    {
+      "at": "2026-12-04T11:35:27.163555+00:00",
+      "event": "reserved",
+      "session": "b3493743167c4c8da0cc9f2ef31ff8d1",
+      "phase": "phase1_baseline_calibration",
+      "policy": "acquire:qwen4-gpu",
+      "pre_balance_cu": 823.6,
+      "upper_rate": 15.0,
+      "forecast_cu": 16.5,
+      "shutdown_lag_hours": 0.1
+    }
+  ],
+  "active_session": {
+    "at": "2026-12-04T11:35:27.163555+00:00",
+    "event": "reserved",
+    "session": "b3493743167c4c8da0cc9f2ef31ff8d1",
+    "phase": "phase1_baseline_calibration",
+    "policy": "acquire:qwen4-gpu",
+    "pre_balance_cu": 823.6,
+    "upper_rate": 15.0,
+    "forecast_cu": 16.5,
+    "shutdown_lag_hours": 0.1,
+    "last_balance_cu": 823.6,
+    "accrued_cu": 0,
+    "started_epoch": 1796384127.1691654,
+    "rate_epoch": 1796384127.1691658,
+    "rate_balance_cu": 823.6
+  }
+}

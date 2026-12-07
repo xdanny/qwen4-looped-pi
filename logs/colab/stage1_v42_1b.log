@@ -1,0 +1,26 @@
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[transformers] `chunk_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[transformers] `past_key_values`/`cache_params` are deprecated. Use `cache` instead.
+[S1B-v42 step   1/20] T=3 tok=  398 loss=0.0947 ce=0.0946 kl=0.0011 grad=0.691 dt=78.9s
+[S1B-v42 step   2/20] T=3 tok= 1591 loss=0.4369 ce=0.4367 kl=0.0027 grad=0.400 dt=110.2s
+[S1B-v42 step   3/20] T=3 tok= 3680 loss=0.3147 ce=0.3145 kl=0.0017 grad=0.224 dt=114.5s
+[S1B-v42 step   4/20] T=3 tok= 2157 loss=0.4807 ce=0.4805 kl=0.0021 grad=0.660 dt=87.3s
+[S1B-v42 step   5/20] T=3 tok= 3189 loss=0.4396 ce=0.4392 kl=0.0039 grad=0.342 dt=107.4s
+[S1B-v42 step   6/20] T=3 tok= 3755 loss=0.2124 ce=0.2119 kl=0.0043 grad=0.290 dt=104.8s
+[S1B-v42 step   7/20] T=3 tok=  830 loss=0.2592 ce=0.2581 kl=0.0111 grad=0.661 dt=81.3s
+[S1B-v42 step   8/20] T=3 tok= 3564 loss=0.1999 ce=0.1994 kl=0.0041 grad=0.477 dt=106.4s
+[S1B-v42 step   9/20] T=3 tok= 1520 loss=0.1222 ce=0.1214 kl=0.0083 grad=0.410 dt=114.7s
+[S1B-v42 step  10/20] T=3 tok= 1197 loss=0.2621 ce=0.2609 kl=0.0123 grad=0.541 dt=94.2s
+[S1B-v42 saved] /content/runs/stage1_v42_1b_ckpts/pi_step_0010
+[S1B-v42 step  11/20] T=3 tok= 3890 loss=0.3570 ce=0.3564 kl=0.0060 grad=0.355 dt=115.5s
+[S1B-v42 step  12/20] T=3 tok= 2942 loss=0.2260 ce=0.2252 kl=0.0077 grad=0.454 dt=115.8s
+[S1B-v42 step  13/20] T=3 tok= 2139 loss=0.3152 ce=0.3135 kl=0.0174 grad=0.966 dt=88.8s
+[S1B-v42 step  14/20] T=3 tok=  991 loss=0.4496 ce=0.4475 kl=0.0215 grad=0.653 dt=87.1s
+[S1B-v42 step  15/20] T=3 tok=  977 loss=0.4344 ce=0.4323 kl=0.0202 grad=1.269 dt=84.3s
+[S1B-v42 step  16/20] T=3 tok= 2268 loss=0.4057 ce=0.4042 kl=0.0156 grad=0.669 dt=115.4s
+[S1B-v42 step  17/20] T=3 tok= 2919 loss=0.1910 ce=0.1894 kl=0.0152 grad=0.425 dt=113.6s
+[S1B-v42 step  18/20] T=3 tok= 1961 loss=0.1570 ce=0.1558 kl=0.0124 grad=0.547 dt=98.4s
+[S1B-v42 step  19/20] T=3 tok= 1316 loss=0.1911 ce=0.1879 kl=0.0325 grad=0.482 dt=100.2s
+[S1B-v42 step  20/20] T=3 tok= 1841 loss=0.3782 ce=0.3759 kl=0.0226 grad=0.487 dt=107.7s
+[S1B-v42 saved] /content/runs/stage1_v42_1b_ckpts/pi_step_0020
+{"out_dir": "/content/runs/stage1_v42_1b", "loop_recipe": "v4.2", "steps": 0, "pi_steps": 20, "ce_windows": 39, "kl_windows": 53, "dev_windows": 5, "carry": {"depth": 3, "nll_d1": 0.2914019557683612, "nll_t2": 0.2913236744985983, "nll_t3": 0.2925075981897012, "intact_ce": 0.2925075981897012, "carry_suppressed_ce": 0.2914019557683612, "carry_gain_t2": 7.828126976289207e-05, "carry_gain_t3": -0.0011056424213399807, "prog_gain_t3": -0.0011839236911028728, "max_hidden_delta": 36.75, "scored_tokens": 2701, "gate_passed": false, "intact_better": false, "mean_abs_tanh_g_state_base": 0.014425825327634811, "max_abs_tanh_g_state_base": 0.03419722989201546, "mean_abs_g_mix_base": 0.0012783815618604422, "mean_abs_gamma": 0.0005094262887723744, "mean_lora_b_rms": 0.0, "carry_retention_ratio": -0.1234482399352092}}

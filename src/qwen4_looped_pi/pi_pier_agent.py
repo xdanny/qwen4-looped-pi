@@ -161,15 +161,22 @@ class TrajectoryTapProxy:
         require_bridge=False,
     ):
         parsed = parse.urlsplit(upstream)
+        is_loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+        is_auth_tunnel = (
+            parsed.scheme == "https"
+            and bool(api_key)
+            and bool(parsed.hostname)
+            and parsed.hostname.endswith(".trycloudflare.com")
+        )
         if (
             parsed.scheme not in ("http", "https")
-            or parsed.hostname not in ("localhost", "127.0.0.1", "::1")
+            or not (is_loopback or is_auth_tunnel)
             or parsed.path.rstrip("/") != "/v1"
             or parsed.query
             or parsed.fragment
             or parsed.username
         ):
-            raise ValueError("Use the loopback /v1 endpoint of the SSH tunnel")
+            raise ValueError("Use the loopback /v1 endpoint of the SSH tunnel or authenticated HTTPS tunnel")
         self.upstream = upstream.rstrip("/")
         self.model, self.effort, self.seed, self.policy = model, effort, seed, policy
         self.budget = budget or EpisodeBudget.for_effort(effort)

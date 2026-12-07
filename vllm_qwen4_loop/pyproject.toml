@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vllm-qwen4-loop"
+version = "0.1.0"
+description = "Fixed-depth Qwen4 Looped + Pi inference for the Qwen4 NVIDIA vLLM build"
+requires-python = ">=3.11"
+dependencies = ["torch", "safetensors>=0.4.5"]
+
+[project.entry-points."vllm.general_plugins"]
+qwen4_loop = "vllm_qwen4_loop:register"
+
+[tool.setuptools]
+packages = ["vllm_qwen4_loop"]
+package-dir = {vllm_qwen4_loop = "."}

@@ -391,6 +391,31 @@ class TrainingTraceAudit:
         self.audit = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.audit)
         self.index = self.audit.Benchmark(Path(tasks))
+        # Exclude standard OSS license-header boilerplate windows from tool-output patch overlap
+        # (e.g. Apache-2.0 / MIT headers that appear in DeepSWE Helm files and 86% of OSS repos).
+        _LICENSE_MARKERS = (
+            "apache license",
+            "licensed under the apache",
+            "you may not use this file except in compliance",
+            "you may obtain a copy of the license",
+            "unless required by applicable law",
+            "distributed on an as is basis",
+            "without warranties or conditions of any kind",
+            "governing permissions and limitations under the license",
+            "permission is hereby granted",
+            "above copyright notice and this permission notice",
+            "software is provided as is",
+            "without warranty of any kind",
+            "merchantability fitness for a particular purpose",
+            "redistribution and use in source",
+            "all rights reserved",
+            "mit license",
+            "gnu general public license",
+            "mozilla public license",
+        )
+        self.index.patch_windows = {
+            w for w in self.index.patch_windows if not any(m in " ".join(w) for m in _LICENSE_MARKERS)
+        }
         self.pool = set(json.loads(Path(protocol).read_text())["train_pool"])
         self.unicode_prompts = []
         for path in Path(tasks).glob("*/instruction.md"):

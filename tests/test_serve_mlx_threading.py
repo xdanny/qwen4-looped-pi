@@ -152,3 +152,28 @@ def test_early_close_cancels_worker_without_extra_tokens_and_propagates_errors()
         assert closed_on[0] == closed_on[1]
     finally:
         service.close()
+
+
+def test_cleanup_failure_on_normal_end_token_propagates():
+    """Exceptions raised in generator finally blocks on normal stops propagate instead of returning 200 OK."""
+
+    def generate(prompt, limit, sampling):
+        try:
+            yield 10
+            yield 99  # normal end token
+        finally:
+            raise RuntimeError("cache publish failed")
+
+    generate.last_metrics = {}
+    service = Service(_StubTokenizer(), generate, "test-model", 1024, 128)
+    try:
+        prepared = service.prepare({
+            "model": "test-model",
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "off",
+            "max_tokens": 10,
+        })
+        with pytest.raises(RuntimeError, match="cache publish failed"):
+            list(service.events(prepared))
+    finally:
+        service.close()

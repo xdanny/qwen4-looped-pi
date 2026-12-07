@@ -214,7 +214,7 @@ class _GenerateWorker:
                     try:
                         close()
                     except Exception as close_exc:
-                        if error is None and not cancel.is_set():
+                        if error is None:
                             error = close_exc
                 if error is not None:
                     out.put(("error", error))
@@ -255,6 +255,7 @@ class _GenerateWorker:
                             finished = True
                         elif kind == "error":
                             finished = True
+                            raise payload
 
         return tokens(), lambda: metrics
 

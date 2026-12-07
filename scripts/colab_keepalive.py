@@ -34,7 +34,7 @@ def main() -> int:
         ts = datetime.now(timezone.utc).strftime("%H:%M:%SZ")
         if r.returncode != 0:
             err = (r.stderr + " " + r.stdout).strip()
-            if "No active" in err or "not found" in err or "404" in err:
+            if "No active" in err or "Session not found" in err or "HTTP 404" in err:
                 print(f"[{ts}] Session gone: {err[:200]}", flush=True)
                 return 1
             consec_fail += 1

@@ -1,0 +1,44 @@
+[transformers] `causal_conv1d_fn` is falling back to its reference PyTorch implementation because `causal_conv1d` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[transformers] `chunk_gated_delta_rule` is falling back to its reference PyTorch implementation because `flash-linear-attention` is either not installed or doesn't support the device or the arguments of the inputs. This is correct but much slower.
+[RLVR mb0g0e0c0-adv+0.79] S=21386 tok= 5543 mean_abs=0.0209 bias=-0.0011 peak=48.5GiB
+[RLVR mb0g0e1c0-adv-1.36] S=32767 tok= 8635 mean_abs=0.0278 bias=-0.0020 peak=56.4GiB
+[RLVR mb0g0e2c0-adv+0.72] S=32745 tok= 8228 mean_abs=0.0155 bias=-0.0007 peak=62.3GiB
+[RLVR mb0g0e3c0-adv+0.64] S=30283 tok=10339 mean_abs=0.0238 bias=-0.0006 peak=62.3GiB
+[RLVR mb0g0e4c0-adv-1.46] S=31090 tok=16078 mean_abs=0.0138 bias=-0.0023 peak=62.3GiB
+[RLVR mb0g0e5c0-adv+0.67] S=32547 tok=11736 mean_abs=0.0117 bias=+0.0003 peak=62.3GiB
+[RLVR mb0g2e0c0-adv+0.40] S=31571 tok=14338 mean_abs=0.0243 bias=-0.0021 peak=62.3GiB
+[RLVR mb0g2e1c0-adv+0.40] S=25625 tok= 8952 mean_abs=0.0185 bias=-0.0012 peak=62.3GiB
+[RLVR mb0g2e2c0-adv+0.45] S=15366 tok= 2959 mean_abs=0.0369 bias=-0.0014 peak=62.3GiB
+[RLVR mb0g2e2c1-adv+0.45] S=28377 tok= 6089 mean_abs=0.0274 bias=+0.0046 peak=62.3GiB
+[RLVR mb0g2e3c0-adv-2.23] S= 8658 tok=  866 mean_abs=0.0720 bias=-0.0091 peak=62.3GiB
+[RLVR mb0g2e4c0-adv+0.47] S=24249 tok= 8659 mean_abs=0.0234 bias=+0.0009 peak=62.3GiB
+[RLVR mb0g2e5c0-adv+0.51] S=23317 tok= 8176 mean_abs=0.0374 bias=+0.0015 peak=62.3GiB
+[RLVR mb0g4e0c0-adv+0.04] S= 9312 tok= 2872 mean_abs=0.0364 bias=-0.0016 peak=62.3GiB
+[RLVR mb0g4e1c0-adv-0.11] S=24632 tok=14726 mean_abs=0.0181 bias=-0.0011 peak=62.3GiB
+[RLVR mb0g4e2c0-adv+0.04] S=11116 tok= 4642 mean_abs=0.0398 bias=-0.0018 peak=62.3GiB
+[RLVR mb0g4e3c0-adv-0.01] S= 9682 tok= 5530 mean_abs=0.0391 bias=-0.0001 peak=62.3GiB
+[RLVR mb0g4e4c0-adv+0.04] S=11693 tok= 5823 mean_abs=0.0239 bias=-0.0019 peak=62.3GiB
+[RLVR mb0g4e5c0-adv-0.00] S=17188 tok= 9213 mean_abs=0.0293 bias=-0.0011 peak=62.3GiB
+[RLVR TOTAL PARITY] n=153404 mean_abs=0.0237 p95=0.1276 bias=-0.0008 greedy=0.9661
+[RLVR mb1g1e0c0-adv+0.49] S=16458 tok= 2295 mean_abs=0.0153 bias=-0.0011 peak=62.3GiB
+[RLVR mb1g1e0c1-adv+0.49] S=19656 tok= 2137 mean_abs=0.0125 bias=+0.0009 peak=62.3GiB
+[RLVR mb1g1e1c0-adv-2.23] S=32663 tok= 8580 mean_abs=0.0188 bias=+0.0006 peak=62.3GiB
+[RLVR mb1g1e2c0-adv+0.56] S=21831 tok= 4554 mean_abs=0.0207 bias=-0.0021 peak=62.3GiB
+[RLVR mb1g1e3c0-adv+0.35] S=18871 tok= 3466 mean_abs=0.0250 bias=-0.0029 peak=62.3GiB
+[RLVR mb1g1e3c1-adv+0.35] S=30129 tok= 3861 mean_abs=0.0186 bias=-0.0007 peak=62.3GiB
+[RLVR mb1g1e4c0-adv+0.43] S=32487 tok= 9517 mean_abs=0.0134 bias=-0.0009 peak=62.3GiB
+[RLVR mb1g1e5c0-adv+0.40] S= 9712 tok= 1822 mean_abs=0.0164 bias=+0.0002 peak=62.3GiB
+[RLVR mb1g1e5c1-adv+0.40] S=15312 tok= 3364 mean_abs=0.0254 bias=-0.0039 peak=62.3GiB
+[RLVR mb1g3e0c0-adv+0.47] S=32767 tok= 6574 mean_abs=0.0185 bias=+0.0008 peak=62.3GiB
+[RLVR mb1g3e1c0-adv+0.45] S=24994 tok= 2642 mean_abs=0.0242 bias=-0.0012 peak=62.3GiB
+[RLVR mb1g3e2c0-adv-2.23] S=23031 tok= 3521 mean_abs=0.0350 bias=-0.0002 peak=62.3GiB
+[RLVR mb1g3e3c0-adv+0.35] S=13428 tok= 3610 mean_abs=0.0209 bias=+0.0009 peak=62.3GiB
+[RLVR mb1g3e4c0-adv+0.47] S=32767 tok= 2766 mean_abs=0.0267 bias=-0.0003 peak=62.3GiB
+[RLVR mb1g3e5c0-adv+0.48] S=18955 tok= 3565 mean_abs=0.0245 bias=+0.0013 peak=62.3GiB
+[RLVR mb1g5e0c0-adv+1.00] S=31378 tok= 8325 mean_abs=0.0305 bias=-0.0009 peak=62.3GiB
+[RLVR mb1g5e1c0-adv-0.32] S=32767 tok= 2378 mean_abs=0.0263 bias=+0.0028 peak=62.3GiB
+[RLVR mb1g5e2c0-adv-0.32] S=32767 tok= 2750 mean_abs=0.0342 bias=-0.0039 peak=62.3GiB
+[RLVR mb1g5e3c0-adv-0.32] S=32767 tok= 4456 mean_abs=0.0290 bias=-0.0030 peak=62.3GiB
+[RLVR mb1g5e4c0-adv-0.32] S=32767 tok= 3258 mean_abs=0.0258 bias=-0.0010 peak=62.3GiB
+[RLVR mb1g5e5c0-adv-0.07] S=32767 tok= 2019 mean_abs=0.0283 bias=-0.0024 peak=62.3GiB
+{"objective": "gspo", "arm": "LP", "efficiency_shaping": false, "behavioral_shaping": false, "v42b_shaping": true, "attempts": 36, "solves": 25, "groups": 6, "mixed_groups": 4, "active_groups": 6, "all_solved_efficiency_groups": 1, "shaping_only_zero_groups": 1, "group_weights": [1.0, 1.0, 1.0, 1.0, 1.0, 0.25], "mini_batches": 2, "mini_batches_executed": 2, "optimizer_steps": 2, "clip_bounds": [0.85, 1.15], "kl_beta": 0.005, "lam_prog_rl": 0.25, "updated": true, "mean_logp_bias": -0.0008207040943056076, "parity": {"tokens": 153404, "mean_abs_nats": 0.02366094628072157, "p95_abs_nats": 0.1276067882776261, "greedy_agreement": 0.9661025788115043}, "group_grad_norms": {"gates_1d": 0.01783079095184803, "bridge_2d": 0.0006712016765959561, "pi_qsa_lora": 0.02872210554778576}, "loss": 0.0045415589278726964, "gradient_norm": 0.639746142599026, "grad_norm": 0.639746142599026, "clip_fraction": 0.0, "mean_kl": 0.4912573924640612, "mean_prog_loss": 0.0034664293052628636, "mean_prog_gain_rl": -0.00010533147939929256, "turns_replayed": 1248, "chains_replayed": 40, "per_mini_batch": [{"mini_batch": 0, "group_indices": [0, 2, 4], "active_group_indices": [0, 2, 4], "loss": 0.0015133815625065657, "grad_norm": 1.245678871221387, "clip_fraction": 0.0, "mean_ratio": 0.9987405193257004, "stepped": true}, {"mini_batch": 1, "group_indices": [1, 3, 5], "active_group_indices": [1, 3, 5], "loss": 0.007569736293238828, "grad_norm": 0.03381341397666489, "clip_fraction": 0.0, "mean_ratio": 0.9992266512123718, "stepped": true}], "gradient_norms_after_clip": {"pi": 0.02872210554778576, "loop": 0.017843417823314667}, "provenance": ["qualified_and_audited"], "parent_policy": "dceb8004f9097a7fda06124b6ffe7df9f892f05944b185d8e454c027103d8b5a", "step": 4, "pi_lr": 7.34923e-05, "loop_lr": 1.46985e-05, "prelude_unloaded": true, "vram_after_prelude_unload_bytes": 26149370368, "peak_vram_bytes": 66914910720, "peak_reserved_bytes": 68717379584, "update_seconds": 8454.661182568998, "wall_seconds": 8459.364040962999, "snapshot": "/content/runs/rlvr_v42/lp-0002", "policy": "f3579ca720833e70ed711b45edc35c0e6aca79ea99a1e22a5cca193bfdfec225"}

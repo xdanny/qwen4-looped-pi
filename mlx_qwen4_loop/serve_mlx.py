@@ -9,6 +9,7 @@ import hashlib
 import importlib.util
 import json
 import math
+import queue
 import sys
 import threading
 import time
@@ -173,12 +174,105 @@ def _sampling(body, effort):
     return out
 
 
+class _GenerateWorker:
+    """Runs all generation and cache cleanup on one persistent thread.
+
+    MLX Metal uses thread-local GPU streams, so running successive
+    `ThreadingHTTPServer` requests on ephemeral handler threads can fail when
+    reusing cached model states across threads.
+    """
+
+    def __init__(self, generate):
+        self._generate = generate
+        self._jobs: queue.Queue = queue.Queue()
+        self._thread = threading.Thread(target=self._loop, name="mlx-generate", daemon=True)
+        self._thread.start()
+
+    def _loop(self):
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            prompt, limit, sampling, cancel, ack, out = job
+            tokens = None
+            error = None
+            try:
+                tokens = iter(self._generate(prompt, limit, sampling))
+                for token in tokens:
+                    if cancel.is_set():
+                        break
+                    ack.clear()
+                    out.put(("token", token))
+                    ack.wait()
+                    if cancel.is_set():
+                        break
+            except Exception as exc:
+                error = exc
+            finally:
+                close = getattr(tokens, "close", None)
+                if close:
+                    try:
+                        close()
+                    except Exception as close_exc:
+                        if error is None and not cancel.is_set():
+                            error = close_exc
+                if error is not None:
+                    out.put(("error", error))
+                else:
+                    out.put(("done", getattr(self._generate, "last_metrics", {})))
+
+    def stream(self, prompt, limit, sampling):
+        cancel = threading.Event()
+        ack = threading.Event()
+        out: queue.Queue = queue.Queue()
+        finished = False
+        metrics = {}
+        self._jobs.put((prompt, limit, sampling, cancel, ack, out))
+
+        def tokens():
+            nonlocal finished, metrics
+            try:
+                while True:
+                    kind, payload = out.get()
+                    if kind == "token":
+                        yield payload
+                        ack.set()
+                    elif kind == "done":
+                        metrics = payload
+                        finished = True
+                        return
+                    elif kind == "error":
+                        finished = True
+                        raise payload
+            finally:
+                if not finished:
+                    cancel.set()
+                    ack.set()
+                    while not finished:
+                        kind, payload = out.get()
+                        if kind == "done":
+                            metrics = payload
+                            finished = True
+                        elif kind == "error":
+                            finished = True
+
+        return tokens(), lambda: metrics
+
+    def close(self):
+        self._jobs.put(None)
+        self._thread.join(timeout=5)
+
+
 class Service:
     def __init__(self, tokenizer, generate, model_id, context, max_tokens, *, metrics=False):
         self.tok, self.generate, self.model_id = tokenizer, generate, model_id
         self.context, self.max_tokens = context, max_tokens
         self.metrics = metrics
         self.lock = threading.Lock()
+        self._worker = _GenerateWorker(generate)
+
+    def close(self):
+        self._worker.close()
 
     def prepare(self, body):
         if not isinstance(body, dict) or body.get("model") != self.model_id:
@@ -231,7 +325,7 @@ class Service:
         yield {"role": "assistant"}, None, None
         count, reason = 0, "length"
         with self.lock:
-            tokens = iter(self.generate(prompt, limit, sampling))
+            tokens, get_metrics = self._worker.stream(prompt, limit, sampling)
             try:
                 for token in tokens:
                     count += 1
@@ -246,10 +340,8 @@ class Service:
                     if count >= limit:
                         break
             finally:
-                close = getattr(tokens, "close", None)
-                if close:
-                    close()
-            metrics = getattr(self.generate, "last_metrics", {})
+                tokens.close()
+            metrics = get_metrics()
             if self.metrics and metrics:
                 print(json.dumps(metrics), file=sys.stderr, flush=True)
         for event in parser.finish(reason):
@@ -434,9 +526,12 @@ def main(argv=None):
                           "fuse_projections": args.fuse_projections}), flush=True)
         return benchmark(tokenizer, generate, args.benchmark_tokens, args.context)
     service = Service(tokenizer, generate, args.model_id, args.context, args.max_tokens, metrics=args.metrics)
-    with ThreadingHTTPServer((args.host, args.port), handler(service)) as server:
-        print(f"Serving {args.model_id} at http://{args.host}:{args.port}/v1", flush=True)
-        server.serve_forever()
+    try:
+        with ThreadingHTTPServer((args.host, args.port), handler(service)) as server:
+            print(f"Serving {args.model_id} at http://{args.host}:{args.port}/v1", flush=True)
+            server.serve_forever()
+    finally:
+        service.close()
 
 
 if __name__ == "__main__":
